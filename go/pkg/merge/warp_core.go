@@ -237,7 +237,7 @@ func warpLegEndpoints(pts []Point, start, end *warpTarget) ([]Point, WarpReport,
 	// survives unchanged.
 	for i := range out {
 		out[i].Lat = pts[i].Lat + dispLat[i]
-		out[i].Lon = pts[i].Lon + dispLon[i]
+		out[i].Lon = wrapLon(pts[i].Lon + dispLon[i])
 	}
 	// exactAssignments — a snap's terminal, or any point coincident with a
 	// terminal at measure distance 0 — are applied LAST, as direct overwrites
@@ -358,7 +358,7 @@ func applyWarpAtEnd(
 	}
 
 	vLat := target.Lat - src[ti].Lat
-	vLon := target.Lon - src[ti].Lon
+	vLon := wrapLonDelta(target.Lon - src[ti].Lon)
 	if vLat == 0 && vLon == 0 {
 		// Already exactly coincident. Nothing to blend, and nothing may move —
 		// a zero-magnitude translation must not perturb the interior. This is

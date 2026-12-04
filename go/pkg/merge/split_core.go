@@ -263,7 +263,7 @@ func splitNodeCoord(a, b walkPoint, t float64) (lat, lon float64, ele *float64) 
 		return b.Lat, b.Lon, eleAsPtr(b.Ele)
 	default:
 		return a.Lat + (b.Lat-a.Lat)*t,
-			a.Lon + (b.Lon-a.Lon)*t,
+			wrapLon(a.Lon + wrapLonDelta(b.Lon-a.Lon)*t),
 			interpEle(a.Ele, b.Ele, t)
 	}
 }

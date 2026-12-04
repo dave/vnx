@@ -94,7 +94,7 @@ func warpLegAtBoundaries(pts []Point, boundaries []warpBoundaryTarget) ([]Point,
 		}
 
 		vLat := b.Target.Lat - pts[b.Idx].Lat
-		vLon := b.Target.Lon - pts[b.Idx].Lon
+		vLon := wrapLonDelta(b.Target.Lon - pts[b.Idx].Lon)
 		if vLat == 0 && vLon == 0 {
 			// Already exactly coincident — the boundary's own resolved node IS
 			// where the leg already is (an exact match, or one of
@@ -189,7 +189,7 @@ func warpLegAtBoundaries(pts []Point, boundaries []warpBoundaryTarget) ([]Point,
 	// clobbering another's.
 	for i := range out {
 		out[i].Lat = pts[i].Lat + dispLat[i]
-		out[i].Lon = pts[i].Lon + dispLon[i]
+		out[i].Lon = wrapLon(pts[i].Lon + dispLon[i])
 	}
 	// Exact assignments last, overriding the sum — same "assign, don't
 	// compute" requirement warpLegEndpoints' own exact list exists for.

@@ -1,6 +1,9 @@
 package merge
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // A leg next to the 180° line warps the short way round. The longitude
 // difference between a source point and its target is taken on the
@@ -12,7 +15,8 @@ func TestWarpLeg_AcrossAntimeridian_MovesShortWay(t *testing.T) {
 	for i := range pts {
 		pts[i] = Point{Lat: lat, Lon: wrapLon(179.99995 - float64(i)*0.0001)}
 	}
-	// The end point is at 179.99955; its target is on the other side.
+	// pts[0] is at 179.99995 (and rev[last] when reversed); its target is
+	// 0.0001° east, on the other side of the 180° line.
 	end := &warpTarget{Lat: lat, Lon: -179.99995}
 	start := &warpTarget{Lat: lat, Lon: -179.99995}
 	got, _, err := warpLegEndpoints(pts, start, nil)
@@ -42,12 +46,63 @@ func TestWarpLeg_AcrossAntimeridian_MovesShortWay(t *testing.T) {
 	}
 	last := len(got) - 1
 	for i := range got {
+		if got[i].Lon < -180 || got[i].Lon > 180 {
+			t.Errorf("end warp: point %d: lon %v is outside [-180, 180]", i, got[i].Lon)
+		}
 		if d := HaversineMetres(got[i].Lat, got[i].Lon, rev[i].Lat, rev[i].Lon); d > 60 {
 			t.Errorf("end warp: point %d moved %.0f m, want at most 60 m", i, d)
 		}
 	}
 	if got[last].Lat != end.Lat || got[last].Lon != end.Lon {
 		t.Errorf("end = (%v,%v), want the target (%v,%v)", got[last].Lat, got[last].Lon, end.Lat, end.Lon)
+	}
+}
+
+// A terminal at -180° whose target is +180° at the same latitude (and vice
+// versa) is already coincident on the cylinder (vLon == 0), but must still be
+// pinned bit-exact to target.Lon so checkTerminalsExact passes.
+func TestWarpLeg_AntimeridianOppositeSignExact(t *testing.T) {
+	const lat = -16.8
+	cases := []struct {
+		name      string
+		srcLon    float64
+		targetLon float64
+	}{
+		{"minus180_to_plus180", -180, 180},
+		{"plus180_to_minus180", 180, -180},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/start", func(t *testing.T) {
+			pts := []Point{
+				{Lat: lat, Lon: tc.srcLon},
+				{Lat: lat, Lon: 179.9999},
+				{Lat: lat, Lon: 179.9998},
+			}
+			target := &warpTarget{Lat: lat, Lon: tc.targetLon}
+			got, _, err := warpLegEndpoints(pts, target, nil)
+			if err != nil {
+				t.Fatalf("warpLegEndpoints (start): %v", err)
+			}
+			if math.Float64bits(got[0].Lon) != math.Float64bits(tc.targetLon) {
+				t.Errorf("start lon = %v, want bit-exact %v", got[0].Lon, tc.targetLon)
+			}
+		})
+		t.Run(tc.name+"/end", func(t *testing.T) {
+			pts := []Point{
+				{Lat: lat, Lon: 179.9998},
+				{Lat: lat, Lon: 179.9999},
+				{Lat: lat, Lon: tc.srcLon},
+			}
+			target := &warpTarget{Lat: lat, Lon: tc.targetLon}
+			got, _, err := warpLegEndpoints(pts, nil, target)
+			if err != nil {
+				t.Fatalf("warpLegEndpoints (end): %v", err)
+			}
+			last := len(got) - 1
+			if math.Float64bits(got[last].Lon) != math.Float64bits(tc.targetLon) {
+				t.Errorf("end lon = %v, want bit-exact %v", got[last].Lon, tc.targetLon)
+			}
+		})
 	}
 }
 

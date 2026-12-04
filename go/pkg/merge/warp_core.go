@@ -364,6 +364,12 @@ func applyWarpAtEnd(
 		// a zero-magnitude translation must not perturb the interior. This is
 		// also the branch a leg whose terminal is already on its node takes on
 		// re-import. Still joins: the caller sets the node off `target != nil`.
+		//
+		// Pin the terminal bit-exact on the target (mirroring warp_boundary.go):
+		// a terminal at -180 with target +180 (or vice versa) has vLon == 0 on
+		// the cylinder, so skipping the exact assignment would leave the
+		// opposite sign and fail checkTerminalsExact.
+		*exact = append(*exact, exactAssignment{ti, target.Lat, target.Lon})
 		return false, nil
 	}
 

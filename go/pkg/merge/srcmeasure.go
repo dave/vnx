@@ -344,7 +344,7 @@ func (sa *sourceMeasure) LatLonAt(p sourcePos) (lat, lon float64, err error) {
 		return 0, 0, err
 	}
 	a, b := sa.Pts[p.Edge], sa.Pts[p.Edge+1]
-	return a.Lat + p.Frac*(b.Lat-a.Lat), a.Lon + p.Frac*(b.Lon-a.Lon), nil
+	return a.Lat + p.Frac*(b.Lat-a.Lat), wrapLon(a.Lon + p.Frac*wrapLonDelta(b.Lon-a.Lon)), nil
 }
 
 // eleAt is p's elevation, linearly interpolated along its edge from the

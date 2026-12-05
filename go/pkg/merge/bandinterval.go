@@ -69,7 +69,7 @@ type segFrame struct {
 func newSegFrame(aLat, aLon, bLat, bLon float64) segFrame {
 	midLat := (aLat + bLat) * 0.5
 	cosLat := detmath.Cos(midLat * math.Pi / 180.0)
-	bx := float64((bLon - aLon) * MetresPerDeg * cosLat)
+	bx := float64(wrapLonDelta(bLon-aLon) * MetresPerDeg * cosLat)
 	by := float64((bLat - aLat) * MetresPerDeg)
 	return segFrame{
 		aLat:   aLat,
@@ -282,9 +282,14 @@ func bandPieces(p, q, a, b Point, d float64) (pieces [3]BandPiece, n int, joins 
 	// Every product that meets an add or a subtract is converted to float64,
 	// so arm64 (which fuses x*y+z into one FMA) gives amd64's bits
 	// (pkg/detmath).
-	px := float64((p.Lon - f.aLon) * MetresPerDeg * f.CosLat)
+	pDLon := wrapLonDelta(p.Lon - f.aLon)
+	qDLon := wrapLonDelta(q.Lon - f.aLon)
+	if math.Abs(qDLon-pDLon) > 180 {
+		qDLon = pDLon + wrapLonDelta(q.Lon-p.Lon)
+	}
+	px := float64(pDLon * MetresPerDeg * f.CosLat)
 	py := float64((p.Lat - f.aLat) * MetresPerDeg)
-	qx := float64((q.Lon - f.aLon) * MetresPerDeg * f.CosLat)
+	qx := float64(qDLon * MetresPerDeg * f.CosLat)
 	qy := float64((q.Lat - f.aLat) * MetresPerDeg)
 	dx, dy := qx-px, qy-py
 	dsq := float64(dx*dx) + float64(dy*dy)

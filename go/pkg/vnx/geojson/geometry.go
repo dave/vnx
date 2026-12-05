@@ -76,10 +76,24 @@ func ringProblem(ring []vnx.Position) string {
 // the sign is, and rounding is idempotent, so emit's own rounding writes the
 // same values either way.
 func signedArea(ring []vnx.Position) float64 {
+	if len(ring) < 2 {
+		return 0
+	}
 	var sum float64
+	shift := 0.0
+	prev := vnx.RoundPosition(ring[0])
 	for i := 0; i < len(ring)-1; i++ {
-		a, b := vnx.RoundPosition(ring[i]), vnx.RoundPosition(ring[i+1])
-		sum += a.Lon*b.Lat - b.Lon*a.Lat
+		next := vnx.RoundPosition(ring[i+1])
+		aLon := prev.Lon + shift
+		dLon := next.Lon - prev.Lon
+		if dLon > 180 {
+			shift -= 360
+		} else if dLon < -180 {
+			shift += 360
+		}
+		bLon := next.Lon + shift
+		sum += aLon*next.Lat - bLon*prev.Lat
+		prev = next
 	}
 	return sum
 }

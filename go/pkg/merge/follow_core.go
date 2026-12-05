@@ -212,9 +212,9 @@ func ClosestPointOnSeg(aLat, aLon, bLat, bLon, probeLat, probeLon float64) (dist
 	// Every product that meets an add or a subtract is converted to float64,
 	// and the trig is detmath's: the result is the same on arm64, which fuses
 	// x*y+z into one FMA, as on amd64, which does not (pkg/detmath).
-	bx := float64((bLon - aLon) * MetresPerDeg * cosLat)
+	bx := float64(wrapLonDelta(bLon-aLon) * MetresPerDeg * cosLat)
 	by := float64((bLat - aLat) * MetresPerDeg)
-	px := float64((probeLon - aLon) * MetresPerDeg * cosLat)
+	px := float64(wrapLonDelta(probeLon-aLon) * MetresPerDeg * cosLat)
 	py := float64((probeLat - aLat) * MetresPerDeg)
 
 	lenSq := float64(bx*bx) + float64(by*by)
@@ -271,7 +271,7 @@ func densifySource(pts []Point, step float64) (dpts []Point, orig []bool) {
 				f := float64(j) * step / segLen
 				dpts = append(dpts, Point{
 					Lat: a.Lat + float64(f*(c.Lat-a.Lat)), // float64: no FMA, the same on every arch (pkg/detmath)
-					Lon: a.Lon + float64(f*(c.Lon-a.Lon)),
+					Lon: wrapLon(a.Lon + float64(f*wrapLonDelta(c.Lon-a.Lon))),
 					Ele: lerpEle(a.Ele, c.Ele, f),
 				})
 				orig = append(orig, false)
@@ -772,6 +772,38 @@ func newHintPoly(verts []Point) *hintPoly {
 	return hp
 }
 
+// lonBoxDistDeg returns the shortest longitudinal distance in degrees from lon
+// to an axis-aligned longitude interval [minLon, maxLon] on the 360° circle.
+// When maxLon-minLon > 180 the vertex box may straddle the ±180° seam, so the
+// short-way edges can pass through ±180° outside [minLon, maxLon]; returning 0
+// keeps every bounding-box distance a valid lower bound.
+func lonBoxDistDeg(lon, minLon, maxLon float64) float64 {
+	if maxLon-minLon > 180 {
+		return 0
+	}
+	if lon < minLon {
+		d := minLon - lon
+		if wrap := 360 - (maxLon - lon); wrap < d {
+			d = wrap
+		}
+		if d < 0 {
+			return 0
+		}
+		return d
+	}
+	if lon > maxLon {
+		d := lon - maxLon
+		if wrap := 360 - (lon - minLon); wrap < d {
+			d = wrap
+		}
+		if d < 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
+}
+
 // boxDistM is the planar metres from (lat,lon) to an axis-aligned box, using
 // cosMin for the longitude axis so the result is a true lower bound on the
 // distance to any edge inside the box. Zero when the point is inside.
@@ -782,12 +814,7 @@ func boxDistM(lat, lon, minLat, maxLat, minLon, maxLon, cosMin float64) float64 
 	} else if lat > maxLat {
 		dLatM = (lat - maxLat) * MetresPerDeg
 	}
-	dLonM := 0.0
-	if lon < minLon {
-		dLonM = (minLon - lon) * MetresPerDeg * cosMin
-	} else if lon > maxLon {
-		dLonM = (lon - maxLon) * MetresPerDeg * cosMin
-	}
+	dLonM := lonBoxDistDeg(lon, minLon, maxLon) * MetresPerDeg * cosMin
 	return math.Hypot(dLatM, dLonM)
 }
 
@@ -919,12 +946,7 @@ func (pc *PreppedCandidate) projectRangeCeil(lat, lon, minMeasure, maxMeasure, c
 			} else if lat > pc.suffMaxLat[i] {
 				dLatM = (lat - pc.suffMaxLat[i]) * MetresPerDeg
 			}
-			dLonM := 0.0
-			if lon < pc.suffMinLon[i] {
-				dLonM = (pc.suffMinLon[i] - lon) * MetresPerDeg * pc.cosMin
-			} else if lon > pc.suffMaxLon[i] {
-				dLonM = (lon - pc.suffMaxLon[i]) * MetresPerDeg * pc.cosMin
-			}
+			dLonM := lonBoxDistDeg(lon, pc.suffMinLon[i], pc.suffMaxLon[i]) * MetresPerDeg * pc.cosMin
 			if dLatM*dLatM+dLonM*dLonM > bound*bound {
 				break
 			}
@@ -940,7 +962,7 @@ func (pc *PreppedCandidate) projectRangeCeil(lat, lon, minMeasure, maxMeasure, c
 			measure = a
 			dist = d
 			plat = a0.Lat + t*(a1.Lat-a0.Lat)
-			plon = a0.Lon + t*(a1.Lon-a0.Lon)
+			plon = wrapLon(a0.Lon + t*wrapLonDelta(a1.Lon-a0.Lon))
 			ok = true
 		}
 	}
@@ -967,7 +989,7 @@ func (pc *PreppedCandidate) interpOnCanon(at float64) (lat, lon float64) {
 	}
 	t := (at - pc.cumMeasure[i]) / segLen
 	a0, a1 := pc.Verts[i], pc.Verts[i+1]
-	return a0.Lat + t*(a1.Lat-a0.Lat), a0.Lon + t*(a1.Lon-a0.Lon)
+	return a0.Lat + t*(a1.Lat-a0.Lat), wrapLon(a0.Lon + t*wrapLonDelta(a1.Lon-a0.Lon))
 }
 
 // interpEle linearly interpolates the candidate's elevation at measure `at`,
@@ -1051,11 +1073,6 @@ func (pc *PreppedCandidate) chunkBeyond(c int, lat, lon, marginM float64) bool {
 	} else if lat > pc.chMaxLat[c] {
 		dLatM = (lat - pc.chMaxLat[c]) * MetresPerDeg
 	}
-	dLonM := 0.0
-	if lon < pc.chMinLon[c] {
-		dLonM = (pc.chMinLon[c] - lon) * MetresPerDeg * pc.cosMin
-	} else if lon > pc.chMaxLon[c] {
-		dLonM = (lon - pc.chMaxLon[c]) * MetresPerDeg * pc.cosMin
-	}
+	dLonM := lonBoxDistDeg(lon, pc.chMinLon[c], pc.chMaxLon[c]) * MetresPerDeg * pc.cosMin
 	return dLatM*dLatM+dLonM*dLonM > marginM*marginM
 }

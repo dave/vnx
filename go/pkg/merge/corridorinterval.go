@@ -308,7 +308,7 @@ func orientedFootMeasure(p, q, a, b Point, pc *PreppedCandidate, e int, t0, t1 f
 			lat, lon = q.Lat, q.Lon
 		default:
 			lat = p.Lat + t*(q.Lat-p.Lat)
-			lon = p.Lon + t*(q.Lon-p.Lon)
+			lon = wrapLon(p.Lon + t*wrapLonDelta(q.Lon-p.Lon))
 		}
 		_, s := ClosestPointOnSeg(a.Lat, a.Lon, b.Lat, b.Lon, lat, lon)
 		if !allFinite(s) {
@@ -525,10 +525,21 @@ func rectsBeyond(aMinLat, aMaxLat, aMinLon, aMaxLon, bMinLat, bMaxLat, bMinLon, 
 		dLatM = (aMinLat - bMaxLat) * MetresPerDeg
 	}
 	dLonDeg := 0.0
-	if aMaxLon < bMinLon {
-		dLonDeg = bMinLon - aMaxLon
-	} else if bMaxLon < aMinLon {
-		dLonDeg = aMinLon - bMaxLon
+	if aMaxLon-aMinLon <= 180 && bMaxLon-bMinLon <= 180 {
+		if aMaxLon < bMinLon {
+			dLonDeg = bMinLon - aMaxLon
+			if wrap := 360 - (bMaxLon - aMinLon); wrap < dLonDeg {
+				dLonDeg = wrap
+			}
+		} else if bMaxLon < aMinLon {
+			dLonDeg = aMinLon - bMaxLon
+			if wrap := 360 - (aMaxLon - bMinLon); wrap < dLonDeg {
+				dLonDeg = wrap
+			}
+		}
+		if dLonDeg < 0 {
+			dLonDeg = 0
+		}
 	}
 	dLonM := 0.0
 	if dLonDeg > 0 {

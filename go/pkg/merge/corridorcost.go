@@ -436,9 +436,14 @@ func canonEdgeDistSqRegimes(a, b, p, q Point) (pieces [3]BandPiece, n int, err e
 
 	f := newSegFrame(p.Lat, p.Lon, q.Lat, q.Lon)
 
-	ax := (a.Lon - f.aLon) * MetresPerDeg * f.CosLat
+	aDLon := wrapLonDelta(a.Lon - f.aLon)
+	bDLon := wrapLonDelta(b.Lon - f.aLon)
+	if math.Abs(bDLon-aDLon) > 180 {
+		bDLon = aDLon + wrapLonDelta(b.Lon-a.Lon)
+	}
+	ax := aDLon * MetresPerDeg * f.CosLat
 	ay := (a.Lat - f.aLat) * MetresPerDeg
-	bx := (b.Lon - f.aLon) * MetresPerDeg * f.CosLat
+	bx := bDLon * MetresPerDeg * f.CosLat
 	by := (b.Lat - f.aLat) * MetresPerDeg
 	dx, dy := bx-ax, by-ay
 	dsq := dx*dx + dy*dy

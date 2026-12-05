@@ -264,7 +264,7 @@ func interpolateMeasurePointM(verts []Point, measure float64) (lat, lon float64)
 	if segLen > 0 {
 		t = (measure - cum[i-1]) / segLen
 	}
-	return a.Lat + t*(b.Lat-a.Lat), a.Lon + t*(b.Lon-a.Lon)
+	return a.Lat + t*(b.Lat-a.Lat), wrapLon(a.Lon + t*wrapLonDelta(b.Lon-a.Lon))
 }
 
 // nearestLineageNode returns the node of `lineage` closest to (lat,lon) within

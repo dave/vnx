@@ -51,34 +51,15 @@ func arcBBoxNearAnyEdge(verts, pts []Point, stayM float64) bool {
 }
 
 // windowStayRect is the AABB of a window of leg points expanded by stayM metres
-// in every direction. The longitude pad is scaled by the window's highest-|lat|
-// cosine so the box is at least stayM metres wide on the ground everywhere in the
-// window (never under-covers). MetresPerDeg is the shared great-circle
-// constant. The window always has at least one point.
+// in every direction. It delegates to [walkSearchBox] so windows near a pole or
+// crossing the ±180° seam widen longitude to [-180, 180] instead of excluding
+// candidates on the far side of the seam. The window always has at least one point.
 func windowStayRect(pts []Point, stayM float64) Bounds {
-	minLat, maxLat := pts[0].Lat, pts[0].Lat
-	minLon, maxLon := pts[0].Lon, pts[0].Lon
-	for _, p := range pts[1:] {
-		if p.Lat < minLat {
-			minLat = p.Lat
-		}
-		if p.Lat > maxLat {
-			maxLat = p.Lat
-		}
-		if p.Lon < minLon {
-			minLon = p.Lon
-		}
-		if p.Lon > maxLon {
-			maxLon = p.Lon
-		}
-	}
-	latForCos := math.Max(math.Abs(minLat), math.Abs(maxLat))
-	dLat := stayM / MetresPerDeg
-	dLon := stayM / (MetresPerDeg * math.Cos(latForCos*math.Pi/180.0))
+	minLat, maxLat, minLon, maxLon := walkSearchBox(pts, stayM)
 	return Bounds{
-		MinLat: minLat - dLat,
-		MaxLat: maxLat + dLat,
-		MinLon: minLon - dLon,
-		MaxLon: maxLon + dLon,
+		MinLat: minLat,
+		MaxLat: maxLat,
+		MinLon: minLon,
+		MaxLon: maxLon,
 	}
 }

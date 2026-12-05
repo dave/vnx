@@ -223,14 +223,18 @@ func splitAntimeridianLine(ps []vnx.Position) [][]vnx.Position {
 			cur = append(cur, b)
 			continue
 		}
-		var exitLon, enterLon, t float64
+		var exitLon, enterLon, dLon, t float64
 		if diff < -180 {
-			dLon := (b.Lon + 360) - a.Lon
-			t = (180 - a.Lon) / dLon
+			dLon = (b.Lon + 360) - a.Lon
+			if dLon != 0 {
+				t = (180 - a.Lon) / dLon
+			}
 			exitLon, enterLon = 180, -180
 		} else {
-			dLon := (a.Lon + 360) - b.Lon
-			t = (a.Lon + 180) / dLon
+			dLon = (a.Lon + 360) - b.Lon
+			if dLon != 0 {
+				t = (a.Lon + 180) / dLon
+			}
 			exitLon, enterLon = -180, 180
 		}
 		crossLat := a.Lat + t*(b.Lat-a.Lat)

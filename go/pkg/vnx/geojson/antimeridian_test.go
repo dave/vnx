@@ -184,3 +184,54 @@ func assertNoAntimeridianJump(t *testing.T, lines [][][]float64) {
 		}
 	}
 }
+
+func TestEmit_LineString_SeamOppositeSignsNoNaN(t *testing.T) {
+	cases := []struct {
+		name string
+		pips []vnx.Position
+	}{
+		{
+			name: "+180_to_-180_diff_lat",
+			pips: []vnx.Position{pos(180, -16.8, nil), pos(-180, -16.6, nil)},
+		},
+		{
+			name: "-180_to_+180_diff_lat",
+			pips: []vnx.Position{pos(-180, -16.8, nil), pos(180, -16.6, nil)},
+		},
+		{
+			name: "through_seam_opposite_signs",
+			pips: []vnx.Position{
+				pos(179.9, -16.9, nil),
+				pos(180, -16.8, nil),
+				pos(-180, -16.6, nil),
+				pos(-179.9, -16.5, nil),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := splitAntimeridianLine(tc.pips)
+			for pi, part := range parts {
+				for vi, p := range part {
+					if math.IsNaN(p.Lon) || math.IsInf(p.Lon, 0) || math.IsNaN(p.Lat) || math.IsInf(p.Lat, 0) {
+						t.Fatalf("part %d vertex %d has non-finite coord: %+v", pi, vi, p)
+					}
+				}
+			}
+			doc := &vnx.Document{
+				Plans: []vnx.Plan{plan(vnx.Plan{Name: tc.name}, lineArc{Pips: tc.pips})},
+			}
+			out, report := writeDoc(t, doc)
+			if report.Emitted != 1 {
+				t.Fatalf("Emitted = %d, want 1", report.Emitted)
+			}
+			if probs := validate([]byte(out)); len(probs) > 0 {
+				t.Fatalf("RFC 7946 validation failed: %v\n%s", probs, out)
+			}
+			var raw any
+			if err := json.Unmarshal([]byte(out), &raw); err != nil {
+				t.Fatalf("invalid JSON output: %v\n%s", err, out)
+			}
+		})
+	}
+}

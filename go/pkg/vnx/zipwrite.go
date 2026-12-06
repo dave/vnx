@@ -15,6 +15,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -35,7 +36,18 @@ type archiveEntry struct {
 	body func(io.Writer) error
 }
 
-// writeZipArchive writes entries as a deflated ZIP archive meeting §7.1.
+// zipMethodForEntry returns zip.Store for already-compressed JPEG attachments
+// (.jpg / .jpeg, case-insensitive) and zip.Deflate for everything else.
+func zipMethodForEntry(name string) uint16 {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".jpg") || strings.HasSuffix(lower, ".jpeg") {
+		return zip.Store
+	}
+	return zip.Deflate
+}
+
+// writeZipArchive writes entries as a ZIP archive meeting §7.1, storing JPEG
+// attachments uncompressed and deflating all other entries.
 //
 // Every entry carries `modified`. Its zero value writes no date at all, which
 // keeps the header constant.
@@ -48,7 +60,7 @@ func writeZipArchive(w io.Writer, modified time.Time, entries []archiveEntry) er
 	for _, e := range entries {
 		ew, err := zw.CreateHeader(&zip.FileHeader{
 			Name:     e.name,
-			Method:   zip.Deflate,
+			Method:   zipMethodForEntry(e.name),
 			Flags:    utf8NameFlag,
 			Modified: modified,
 		})

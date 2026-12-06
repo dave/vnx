@@ -148,8 +148,12 @@ func TestEverySpec71RuleHolds(t *testing.T) {
 		if h.flags&0x0800 == 0 {
 			t.Errorf("%q: the UTF-8 filename flag is not set (flags %#04x)", h.name, h.flags)
 		}
-		if h.method != zip.Deflate {
-			t.Errorf("%q: method %d, want %d (deflate)", h.name, h.method, zip.Deflate)
+		wantMethod := uint16(zip.Deflate)
+		if strings.HasSuffix(strings.ToLower(h.name), ".jpg") || strings.HasSuffix(strings.ToLower(h.name), ".jpeg") {
+			wantMethod = zip.Store
+		}
+		if h.method != wantMethod {
+			t.Errorf("%q: method %d, want %d", h.name, h.method, wantMethod)
 		}
 		if strings.Contains(h.name, `\\`) || strings.HasPrefix(h.name, "/") {
 			t.Errorf("%q is not a safe relative entry path", h.name)
@@ -358,5 +362,70 @@ func TestAnAttachmentNamedLikeADocumentIsStillAnAttachment(t *testing.T) {
 	}
 	if len(c.Attachments) != 1 || c.Attachments[0].Path != "a.vnx" {
 		t.Errorf("attachments = %v, want [a.vnx]", c.Attachments)
+	}
+}
+
+// TestJPEGAttachmentsAreStoredNotDeflated checks that .jpg and .jpeg entries
+// (case-insensitively) are stored uncompressed while doc.vnx and non-JPEG
+// attachments are deflated, and that DecodeContainer round-trips the stored
+// JPEG bytes verbatim.
+func TestJPEGAttachmentsAreStoredNotDeflated(t *testing.T) {
+	jpgBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0xff, 0xd9}
+	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe1, 0x00, 0x08, 'E', 'x', 'i', 'f', 0xff, 0xd9}
+	upperBytes := []byte{0xff, 0xd8, 0xff, 0xdb, 0x00, 0x04, 0x11, 0x22, 0xff, 0xd9}
+	txtBytes := []byte("plain text attachment that should deflate")
+
+	raw := attachmentFixture(t, []vnx.Attachment{
+		{Name: "photos/a.jpg", Body: bytes.NewReader(jpgBytes)},
+		{Name: "photos/b.jpeg", Body: bytes.NewReader(jpegBytes)},
+		{Name: "photos/C.JPG", Body: bytes.NewReader(upperBytes)},
+		{Name: "notes.txt", Body: bytes.NewReader(txtBytes)},
+	})
+
+	wantMethod := map[string]uint16{
+		vnx.RootDocumentName: zip.Deflate,
+		"photos/a.jpg":       zip.Store,
+		"photos/b.jpeg":      zip.Store,
+		"photos/C.JPG":       zip.Store,
+		"notes.txt":          zip.Deflate,
+	}
+	centrals := walkCentralDirectory(t, raw)
+	if len(centrals) != len(wantMethod) {
+		t.Fatalf("got %d entries, want %d", len(centrals), len(wantMethod))
+	}
+	for _, h := range centrals {
+		want, ok := wantMethod[h.name]
+		if !ok {
+			t.Fatalf("unexpected entry %q", h.name)
+		}
+		if h.method != want {
+			t.Errorf("%q: method %d, want %d", h.name, h.method, want)
+		}
+	}
+
+	c, diags, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatalf("DecodeContainer: %v", err)
+	}
+	if len(diags) != 0 {
+		t.Errorf("DecodeContainer diagnostics: %v", diags)
+	}
+	wantBody := map[string][]byte{
+		"photos/a.jpg":  jpgBytes,
+		"photos/b.jpeg": jpegBytes,
+		"photos/C.JPG":  upperBytes,
+		"notes.txt":     txtBytes,
+	}
+	if len(c.Attachments) != len(wantBody) {
+		t.Fatalf("DecodeContainer got %d attachments, want %d", len(c.Attachments), len(wantBody))
+	}
+	for _, att := range c.Attachments {
+		got, err := att.Bytes()
+		if err != nil {
+			t.Fatalf("%q: Bytes(): %v", att.Path, err)
+		}
+		if !bytes.Equal(got, wantBody[att.Path]) {
+			t.Errorf("%q: round-tripped bytes differ: got %x, want %x", att.Path, got, wantBody[att.Path])
+		}
 	}
 }

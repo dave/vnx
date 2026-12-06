@@ -110,7 +110,7 @@ func readZipDirectory(r io.ReaderAt, size int64) ([]zipEntryHeader, error) {
 	if err != nil {
 		return nil, err
 	}
-	if directoryOffset+directorySize > uint64(size) {
+	if directorySize > uint64(size) || directoryOffset > uint64(size)-directorySize {
 		return nil, zipMalformed("the central directory is declared at %d for %d bytes and the archive is %d bytes",
 			directoryOffset, directorySize, size)
 	}
@@ -119,6 +119,10 @@ func readZipDirectory(r io.ReaderAt, size int64) ([]zipEntryHeader, error) {
 		return nil, zipMalformed("reading the central directory: %s", err)
 	}
 
+	if count > directorySize/centralHeaderSize {
+		return nil, zipMalformed("the central directory declares %d entries, more than can fit in %d bytes",
+			count, directorySize)
+	}
 	entries := make([]zipEntryHeader, 0, count)
 	p := 0
 	for i := uint64(0); i < count; i++ {
@@ -473,7 +477,7 @@ func findEndOfCentralDirectory(r io.ReaderAt, size int64) (count, offset, direct
 		return 0, 0, 0, zipMalformed("the archive saturates a 32-bit field and carries no ZIP64 locator")
 	}
 	zip64At := binary.LittleEndian.Uint64(locator[8:])
-	if zip64At+56 > uint64(size) {
+	if uint64(size) < 56 || zip64At > uint64(size)-56 {
 		return 0, 0, 0, zipMalformed("the ZIP64 locator points past the end of the archive")
 	}
 	record := make([]byte, 56)

@@ -19,7 +19,9 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -601,5 +603,77 @@ func TestACorruptAttachmentIsDroppedAndTheRootStillRefuses(t *testing.T) {
 	raw := assemble([]entrySpec{root}, assembleOpts{})
 	if _, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw))); err == nil {
 		t.Error("an archive whose ROOT DOCUMENT fails its CRC was accepted; there is no document to return")
+	}
+}
+
+// assembleZip64EOCD builds a minimal 98-byte ZIP64 archive whose ZIP64
+// end-of-central-directory record declares arbitrary count, directorySize, and
+// directoryOffset values.
+func assembleZip64EOCD(count, dirSize, dirOffset uint64) []byte {
+	var out bytes.Buffer
+	// ZIP64 EOCD record (56 bytes) at offset 0.
+	le32(&out, 0x06064b50)
+	le64(&out, 44)
+	le16(&out, 45)
+	le16(&out, 45)
+	le32(&out, 0)
+	le32(&out, 0)
+	le64(&out, count)
+	le64(&out, count)
+	le64(&out, dirSize)
+	le64(&out, dirOffset)
+	// ZIP64 EOCD locator (20 bytes) at offset 56, pointing at offset 0.
+	le32(&out, 0x07064b50)
+	le32(&out, 0)
+	le64(&out, 0)
+	le32(&out, 1)
+	// Standard EOCD (22 bytes) at offset 76 with saturated fields.
+	le32(&out, 0x06054b50)
+	le16(&out, 0)
+	le16(&out, 0)
+	le16(&out, 0xffff)
+	le16(&out, 0xffff)
+	le32(&out, 0xffffffff)
+	le32(&out, 0xffffffff)
+	le16(&out, 0)
+	return out.Bytes()
+}
+
+// TestZip64EntryCountImpossibleForDirectorySizeIsRefused pins #2233: a damaged
+// or hostile ZIP64 archive claiming 1<<62 entries in a 0-byte directory must
+// return ErrContainer rather than attempting to allocate a slice of that cap.
+func TestZip64EntryCountImpossibleForDirectorySizeIsRefused(t *testing.T) {
+	raw := assembleZip64EOCD(1<<62, 0, 0)
+	_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+	if err == nil {
+		t.Fatal("expected ErrContainer for impossible ZIP64 entry count, got nil")
+	}
+	if !errors.Is(err, vnx.ErrContainer) {
+		t.Errorf("error = %v, want errors.Is(err, vnx.ErrContainer)", err)
+	}
+}
+
+// TestZip64DirectoryBoundsOverflowIsRefused pins #2233: uint64 wrap-around in
+// directoryOffset+directorySize must not slip past the archive bounds check.
+func TestZip64DirectoryBoundsOverflowIsRefused(t *testing.T) {
+	cases := []struct {
+		name      string
+		dirOffset uint64
+		dirSize   uint64
+	}{
+		{name: "size exceeds archive and sum wraps", dirOffset: math.MaxUint64 - 10, dirSize: 100},
+		{name: "size within archive and sum wraps", dirOffset: math.MaxUint64 - 10, dirSize: 50},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := assembleZip64EOCD(1, tc.dirSize, tc.dirOffset)
+			_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+			if err == nil {
+				t.Fatal("expected ErrContainer for overflowing ZIP64 directory bounds, got nil")
+			}
+			if !errors.Is(err, vnx.ErrContainer) {
+				t.Errorf("error = %v, want errors.Is(err, vnx.ErrContainer)", err)
+			}
+		})
 	}
 }

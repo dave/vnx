@@ -82,24 +82,67 @@ func resolveParents(folders []Folder, paths []string, diags []Diagnostic) ([]Fol
 	for i, f := range folders {
 		index[f.ID] = i
 	}
+	parentIdx := make([]int, len(folders))
 	for i := range folders {
 		if folders[i].Parent == "" {
+			parentIdx[i] = -1
 			continue
 		}
 		at := paths[i] + "/parent"
-		if _, ok := index[folders[i].Parent]; !ok {
+		pIdx, ok := index[folders[i].Parent]
+		if !ok {
 			diags = append(diags, Diagnostic{Severity: Warning, Path: at, Code: CodeFolderAbsent,
 				Message: fmt.Sprintf("parent folder %q is not in this document — the folder sits at the root", folders[i].Parent)})
 			folders[i].Parent = ""
+			parentIdx[i] = -1
+			continue
 		}
+		parentIdx[i] = pIdx
 	}
 	// §3.2, §6.2: the folders are taken in document order, and the first folder
 	// of each loop has its `parent` treated as absent. Clearing it breaks that
 	// loop, so no later folder of the same loop is reported. A folder whose
 	// chain only LEADS INTO a loop is not in it and is not reported: following
 	// its parents never comes back to it.
+	//
+	// Functional-graph 3-colour walk (#2525): every node has out-degree <= 1, so
+	// cycles are vertex-disjoint and each node is visited once (O(n)). For each
+	// cycle found, record its lowest document-order index and emit diagnostics in
+	// document order afterwards.
+	const (
+		unvisited uint8 = 0
+		visiting  uint8 = 1
+		done      uint8 = 2
+	)
+	state := make([]uint8, len(folders))
+	breakLoop := make([]bool, len(folders))
+	var path []int
 	for i := range folders {
-		if folders[i].Parent == "" || !inParentLoop(folders, index, i) {
+		if state[i] != unvisited || parentIdx[i] == -1 {
+			continue
+		}
+		path = path[:0]
+		cur := i
+		for cur != -1 && state[cur] == unvisited {
+			state[cur] = visiting
+			path = append(path, cur)
+			cur = parentIdx[cur]
+		}
+		if cur != -1 && state[cur] == visiting {
+			minIdx := cur
+			for j := len(path) - 1; j >= 0 && path[j] != cur; j-- {
+				if path[j] < minIdx {
+					minIdx = path[j]
+				}
+			}
+			breakLoop[minIdx] = true
+		}
+		for _, node := range path {
+			state[node] = done
+		}
+	}
+	for i := range folders {
+		if !breakLoop[i] {
 			continue
 		}
 		diags = append(diags, Diagnostic{Severity: Warning, Path: paths[i] + "/parent", Code: CodeFolderParentLoop,
@@ -136,24 +179,6 @@ func clearAbsentFolders[T any](items []T, paths []string, kind string, held map[
 		*f = ""
 	}
 	return diags
-}
-
-// inParentLoop reports whether following parents from start comes back to
-// start. A chain that only enters a loop never does. The walk is bounded by the
-// folder count: a chain longer than that has repeated a folder.
-func inParentLoop(folders []Folder, index map[string]int, start int) bool {
-	cur := start
-	for range folders {
-		next, ok := index[folders[cur].Parent]
-		if !ok || folders[cur].Parent == "" {
-			return false
-		}
-		if next == start {
-			return true
-		}
-		cur = next
-	}
-	return false
 }
 
 // boolField reads an optional boolean. Absence is not false-by-default in

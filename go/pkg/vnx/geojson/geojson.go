@@ -51,7 +51,7 @@ func Write(w io.Writer, d *vnx.Document) (vnx.WriteReport, error) {
 // network's description goes on its arcs Feature, so a network with no arc
 // has nowhere to put it.
 func WriteWith(w io.Writer, d *vnx.Document, o vnx.WriteOptions) (vnx.WriteReport, error) {
-	f := &features{sw: vnx.Stick(w), opts: o}
+	f := &features{sw: vnx.Stick(w), folderIndex: vnx.NewFolderIndex(d), opts: o}
 	f.sw.WriteString(`{"type":"FeatureCollection","features":[`)
 
 	// ⚠ THE WALK IS IN [vnx.Document] FIELD ORDER, and that is what makes the
@@ -79,8 +79,9 @@ func WriteWith(w io.Writer, d *vnx.Document, o vnx.WriteOptions) (vnx.WriteRepor
 // features is the walk's state: the sink, the count the bridge refuses on, and
 // the casualties.
 type features struct {
-	sw      *vnx.StickyWriter
-	opts    vnx.WriteOptions
+	sw          *vnx.StickyWriter
+	folderIndex *vnx.FolderIndex
+	opts        vnx.WriteOptions
 	emitted int
 	diags   []vnx.Diagnostic
 	// err is a failure the SINK did not cause — today only a coordinate that
@@ -121,8 +122,8 @@ func (f *features) warn(code, path string, args []string, message string) {
 // path cannot be built. The item is KEPT under its bare name: losing a
 // position in a tree GeoJSON cannot express anyway is not worth dropping
 // content over, and it is not worth hiding either.
-func (f *features) flatName(d *vnx.Document, path, folderID, name string) string {
-	flat, ok := vnx.FlatName(d, folderID, name)
+func (f *features) flatName(path, folderID, name string) string {
+	flat, ok := f.folderIndex.FlatName(folderID, name)
 	if !ok {
 		f.warn(vnx.CodeFolderPathUnavailable, path, []string{name},
 			fmt.Sprintf("folder %q is not in this document or its parents form a cycle; the item keeps its bare name", folderID))
@@ -195,7 +196,7 @@ func (f *features) topPoints(d *vnx.Document) {
 	for i := range d.Points {
 		w := &d.Points[i]
 		at := fmt.Sprintf("/points/%d", i)
-		f.begin(f.flatName(d, at, w.Folder, w.Name), f.describe(vnx.ItemPoint, at, w.Name, w.Data))
+		f.begin(f.flatName(at, w.Folder, w.Name), f.describe(vnx.ItemPoint, at, w.Name, w.Data))
 		f.point(w.At)
 		f.end()
 	}
@@ -210,7 +211,7 @@ func (f *features) areas(d *vnx.Document) {
 			f.warn(vnx.CodeItemNoGeometry, at+"/polygon", []string{a.Name}, ringProblem(a.Polygon))
 			continue
 		}
-		f.begin(f.flatName(d, at, a.Folder, a.Name), f.describe(vnx.ItemArea, at, a.Name, a.Data))
+		f.begin(f.flatName(at, a.Folder, a.Name), f.describe(vnx.ItemArea, at, a.Name, a.Data))
 		f.polygon(ring)
 		f.end()
 	}
@@ -257,7 +258,7 @@ func (f *features) tracks(d *vnx.Document) {
 			f.warn(vnx.CodePartialGeometry, fmt.Sprintf("%s/segments/%d", at, j), []string{t.Name},
 				fmt.Sprintf("segment has %d position(s), a GeoJSON LineString needs two", len(t.Segments[j].Pips)))
 		}
-		f.begin(f.flatName(d, at, t.Folder, t.Name), f.describe(vnx.ItemTrack, at, t.Name, t.Data))
+		f.begin(f.flatName(at, t.Folder, t.Name), f.describe(vnx.ItemTrack, at, t.Name, t.Data))
 		f.multiLineString(lines)
 		f.end()
 	}
@@ -277,7 +278,7 @@ func (f *features) plans(d *vnx.Document) {
 				fmt.Sprintf("plan has %d position(s) across %d pass(es), a GeoJSON LineString needs two", len(line), len(r.Walk)))
 			continue
 		}
-		f.begin(f.flatName(d, at, r.Folder, r.Name), f.describe(vnx.ItemPlan, at, r.Name, r.Data))
+		f.begin(f.flatName(at, r.Folder, r.Name), f.describe(vnx.ItemPlan, at, r.Name, r.Data))
 		f.lineString(line)
 		f.end()
 	}
@@ -386,7 +387,7 @@ func (f *features) networks(d *vnx.Document) {
 			f.warn(vnx.CodeItemNoGeometry, at, []string{n.Name},
 				"network holds no arc, point or area that can be placed")
 		} else {
-			base := f.flatName(d, at, n.Folder, n.Name)
+			base := f.flatName(at, n.Folder, n.Name)
 			if len(lines) > 0 {
 				f.begin(base, f.describe(vnx.ItemNetwork, at, n.Name, n.Data))
 				f.multiLineString(lines)
@@ -416,7 +417,7 @@ func (f *features) networks(d *vnx.Document) {
 			}
 		}
 
-		f.highlights(d, n, at, labels.Highlights)
+		f.highlights(n, at, labels.Highlights)
 	}
 }
 
@@ -434,12 +435,12 @@ func inNetworkName(base, name string) string {
 	return base + vnx.PathSeparator + name
 }
 
-func (f *features) highlights(d *vnx.Document, n *vnx.Network, at string, labels []string) {
+func (f *features) highlights(n *vnx.Network, at string, labels []string) {
 	// The network's own flattened name prefixes every highlight's label:
 	// "Folder / Cairngorms / Lairig Ghru / {label}" (§2.7). The separator is the same one, because
 	// a second spelling of the same join is the drift the shared constant
 	// exists to prevent.
-	base, ok := vnx.FlatName(d, n.Folder, n.Name)
+	base, ok := f.folderIndex.FlatName(n.Folder, n.Name)
 	if !ok {
 		base = n.Name // already diagnosed by the network's own flatName call
 	}

@@ -40,7 +40,7 @@ func Write(w io.Writer, d *vnx.Document) (vnx.WriteReport, error) {
 // and a plan's <rte> and a track's <trk> theirs; with no Describe, nothing
 // has a <desc>.
 func WriteWith(w io.Writer, d *vnx.Document, o vnx.WriteOptions) (vnx.WriteReport, error) {
-	g := &writer{doc: d, b: vnx.Stick(w), opts: o}
+	g := &writer{doc: d, folders: vnx.NewFolderIndex(d), b: vnx.Stick(w), opts: o}
 	g.run()
 	if g.err != nil {
 		return vnx.WriteReport{}, g.err
@@ -66,6 +66,7 @@ const (
 
 type writer struct {
 	doc     *vnx.Document
+	folders *vnx.FolderIndex
 	b       *vnx.StickyWriter
 	opts    vnx.WriteOptions
 	err     error
@@ -433,7 +434,7 @@ func noGeometry(path, name string) vnx.Diagnostic {
 // tree GPX cannot express anyway is not worth dropping content over, and it is
 // not worth hiding either.
 func (g *writer) flatName(path, folder, name string, into *[]vnx.Diagnostic) string {
-	flat, ok := vnx.FlatName(g.doc, folder, name)
+	flat, ok := g.folders.FlatName(folder, name)
 	if !ok {
 		*into = append(*into, vnx.Diagnostic{
 			Severity: vnx.Warning,

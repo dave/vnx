@@ -3,7 +3,6 @@ package vnx
 import (
 	"fmt"
 	"strconv"
-	"strings"
 )
 
 // The substrate the lossy writers share (spec 5b §2.2, §2.7, §4.1b).
@@ -85,6 +84,144 @@ type WriteReport struct {
 // 2026-09-02). Space, slash, space — the spaces are part of the ruling.
 const PathSeparator = " / "
 
+const (
+	memoUnresolved uint8 = iota
+	memoVisiting
+	memoResolved
+)
+
+type folderMemo struct {
+	path  string
+	ok    bool
+	state uint8
+}
+
+// FolderIndex resolves folder paths and flattened item names for one
+// [Document], building the id-to-index map once and memoizing each folder's
+// resolved path on first use.
+//
+// Build one per document write via [NewFolderIndex] rather than calling
+// [FolderPath] or [FlatName] per item, which would rebuild the folder map on
+// every lookup. A FolderIndex is not safe for concurrent use by multiple
+// goroutines.
+type FolderIndex struct {
+	folders []Folder
+	index   map[string]int
+	memo    []folderMemo
+}
+
+// NewFolderIndex builds a [FolderIndex] for d. Duplicate folder ids use
+// last-wins semantics, matching [FolderPath].
+func NewFolderIndex(d *Document) *FolderIndex {
+	if d == nil || len(d.Folders) == 0 {
+		return &FolderIndex{}
+	}
+	index := make(map[string]int, len(d.Folders))
+	for i := range d.Folders {
+		index[d.Folders[i].ID] = i
+	}
+	return &FolderIndex{
+		folders: d.Folders,
+		index:   index,
+		memo:    make([]folderMemo, len(d.Folders)),
+	}
+}
+
+// Path returns the flattened path of the folder with this id, with the same
+// semantics as [FolderPath], memoizing resolved folders on first use.
+func (fi *FolderIndex) Path(folderID string) (string, bool) {
+	if folderID == "" {
+		return "", true
+	}
+	if fi == nil || len(fi.index) == 0 {
+		return "", false
+	}
+	start, ok := fi.index[folderID]
+	if !ok {
+		return "", false
+	}
+	if m := &fi.memo[start]; m.state == memoResolved {
+		return m.path, m.ok
+	}
+	return fi.resolve(start)
+}
+
+func (fi *FolderIndex) resolve(start int) (string, bool) {
+	var chain []int
+	cur := start
+	var basePath string
+	baseOK := false
+	hasBase := false
+
+	for {
+		m := &fi.memo[cur]
+		if m.state == memoResolved {
+			basePath = m.path
+			baseOK = m.ok
+			hasBase = true
+			break
+		}
+		if m.state == memoVisiting {
+			// A cycle: no folder on this chain has a path.
+			baseOK = false
+			break
+		}
+		m.state = memoVisiting
+		chain = append(chain, cur)
+
+		parent := fi.folders[cur].Parent
+		if parent == "" {
+			baseOK = true
+			break
+		}
+		next, ok := fi.index[parent]
+		if !ok {
+			// A parent naming nothing leaves the rest of the path unknowable.
+			// Returning the part we walked would be a plausible half-path
+			// nothing marks as partial.
+			baseOK = false
+			break
+		}
+		cur = next
+	}
+
+	if !baseOK {
+		for _, idx := range chain {
+			fi.memo[idx] = folderMemo{state: memoResolved}
+		}
+		return "", false
+	}
+
+	// Unwind chain from highest ancestor down to start so every visited
+	// folder is memoized on this walk.
+	path := basePath
+	for k := len(chain) - 1; k >= 0; k-- {
+		idx := chain[k]
+		if hasBase {
+			path = path + PathSeparator + fi.folders[idx].Name
+		} else {
+			path = fi.folders[idx].Name
+			hasBase = true
+		}
+		fi.memo[idx] = folderMemo{
+			path:  path,
+			ok:    true,
+			state: memoResolved,
+		}
+	}
+	return path, true
+}
+
+// FlatName returns the flattened name of an item in folderID, with the same
+// semantics as [FlatName].
+func (fi *FolderIndex) FlatName(folderID, name string) (string, bool) {
+	path, ok := fi.Path(folderID)
+	if !ok || path == "" {
+		return name, ok
+	}
+	return path + PathSeparator + name, true
+}
+
 // FolderPath is the flattened path of the folder with this id: "Foo / Bar",
 // root first, joined by [PathSeparator].
 //
@@ -115,40 +252,7 @@ func FolderPath(d *Document, folderID string) (string, bool) {
 	if folderID == "" {
 		return "", true
 	}
-	index := make(map[string]int, len(d.Folders))
-	for i := range d.Folders {
-		index[d.Folders[i].ID] = i
-	}
-	i, ok := index[folderID]
-	if !ok {
-		return "", false
-	}
-	var names []string
-	seen := make(map[int]bool, len(d.Folders))
-	for range d.Folders {
-		if seen[i] {
-			return "", false // a cycle: no path exists
-		}
-		seen[i] = true
-		names = append(names, d.Folders[i].Name)
-		parent := d.Folders[i].Parent
-		if parent == "" {
-			// Reverse in place: the walk collected leaf-first.
-			for l, r := 0, len(names)-1; l < r; l, r = l+1, r-1 {
-				names[l], names[r] = names[r], names[l]
-			}
-			return strings.Join(names, PathSeparator), true
-		}
-		i, ok = index[parent]
-		if !ok {
-			// A parent naming nothing leaves the rest of the path unknowable.
-			// Returning the part we walked would be a plausible half-path
-			// nothing marks as partial.
-			return "", false
-		}
-	}
-	// More steps than there are folders: the chain cannot terminate.
-	return "", false
+	return NewFolderIndex(d).Path(folderID)
 }
 
 // FlatName is the name an item carries in a format with no folders (§2.7):
@@ -163,11 +267,10 @@ func FolderPath(d *Document, folderID string) (string, bool) {
 // KML does not call this: it has real nested <Folder> elements and keeps the
 // tree.
 func FlatName(d *Document, folderID, name string) (string, bool) {
-	path, ok := FolderPath(d, folderID)
-	if !ok || path == "" {
-		return name, ok
+	if folderID == "" {
+		return name, true
 	}
-	return path + PathSeparator + name, true
+	return NewFolderIndex(d).FlatName(folderID, name)
 }
 
 // AppKeyDiagnostics is one [CodeAppKeyUnsupported] diagnostic per application

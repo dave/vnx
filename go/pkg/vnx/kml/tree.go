@@ -70,6 +70,7 @@ func arrange(d *vnx.Document) *layout {
 		}
 	}
 
+	folders := vnx.NewFolderIndex(d)
 	for i := range d.Folders {
 		id := d.Folders[i].ID
 		if id == "" || first[id] != i {
@@ -84,7 +85,7 @@ func arrange(d *vnx.Document) *layout {
 		// giving it no bucket would send its contents to the root beside it and
 		// report them as homeless, which they are not.
 		l.byIndex[i] = &bucket{}
-		if _, ok := vnx.FolderPath(d, id); ok {
+		if _, ok := folders.Path(id); ok {
 			l.placeable[i] = true
 		}
 	}

@@ -178,6 +178,119 @@ func measureNodeNearPath(verts []Point, radiusM float64, exclude []NodeID, id No
 	}, true, nil
 }
 
+// walkChunkBox is the expanded lat/lon bounding box of one fixed-size slice of
+// walk segments [loSeg, hiSeg] inclusive, grown by radiusM via walkSearchBox.
+// Any node outside this box is strictly farther than radiusM from every segment
+// in the chunk, so the chunk can be skipped without affecting the result.
+type walkChunkBox struct {
+	loSeg, hiSeg                   int
+	minLat, maxLat, minLon, maxLon float64
+}
+
+// walkChunkMatcher holds a walk's prebuilt WalkProjector and fixed-size chunk
+// bounding boxes so nodesNearPath can test many candidate nodes against one
+// walk without rebuilding the projector or scanning out-of-range chunks.
+type walkChunkMatcher struct {
+	proj    *WalkProjector
+	radiusM float64
+	chunks  []walkChunkBox
+}
+
+func newWalkChunkMatcher(verts []Point, radiusM float64, fullLon bool) (*walkChunkMatcher, error) {
+	proj, err := newWalkProjector(verts)
+	if err != nil {
+		return nil, err
+	}
+	nedges := len(verts) - 1
+	// When the whole walk's search box widened longitude to [-180, 180]
+	// (antimeridian crossing, >180° span, or polar proximity), keep a single
+	// chunk so longitude pruning cannot disagree with wrapLonDelta in
+	// projectRange.
+	if fullLon {
+		return &walkChunkMatcher{
+			proj:    proj,
+			radiusM: radiusM,
+			chunks: []walkChunkBox{{
+				loSeg:  0,
+				hiSeg:  nedges - 1,
+				minLat: -90,
+				maxLat: 90,
+				minLon: -180,
+				maxLon: 180,
+			}},
+		}, nil
+	}
+	nchunks := (nedges + chunkEdges - 1) / chunkEdges
+	chunks := make([]walkChunkBox, nchunks)
+	for ch := range nchunks {
+		loSeg := ch * chunkEdges
+		hiSeg := min((ch+1)*chunkEdges-1, nedges-1)
+		// Segment range [loSeg, hiSeg] spans vertices [loSeg, hiSeg+1] inclusive.
+		minLat, maxLat, minLon, maxLon := walkSearchBox(verts[loSeg:hiSeg+2], radiusM)
+		chunks[ch] = walkChunkBox{
+			loSeg:  loSeg,
+			hiSeg:  hiSeg,
+			minLat: minLat,
+			maxLat: maxLat,
+			minLon: minLon,
+			maxLon: maxLon,
+		}
+	}
+	return &walkChunkMatcher{
+		proj:    proj,
+		radiusM: radiusM,
+		chunks:  chunks,
+	}, nil
+}
+
+// project projects (nLat, nLon) onto only the chunks whose expanded box
+// contains the node, returning the best projection (ties to the earlier
+// segment, matching full-walk projectRange) and how many chunks were visited.
+func (m *walkChunkMatcher) project(nLat, nLon float64) (best CanonWalkProjection, chunksVisited int, found bool, err error) {
+	best.DistM = math.MaxFloat64
+	for _, ch := range m.chunks {
+		if nLat < ch.minLat || nLat > ch.maxLat || nLon < ch.minLon || nLon > ch.maxLon {
+			continue
+		}
+		chunksVisited++
+		p, err := m.proj.projectRange(nLat, nLon, ch.loSeg, ch.hiSeg)
+		if err != nil {
+			return CanonWalkProjection{}, chunksVisited, false, err
+		}
+		if p.DistM < best.DistM {
+			best = p
+			found = true
+		}
+	}
+	return best, chunksVisited, found, nil
+}
+
+func (m *walkChunkMatcher) measureNode(exclude []NodeID, id NodeID, nLat, nLon float64) (nodeNearPath, bool, error) {
+	if slices.Contains(exclude, id) {
+		return nodeNearPath{}, false, nil
+	}
+	proj, _, found, err := m.project(nLat, nLon)
+	if err != nil {
+		return nodeNearPath{}, false, err
+	}
+	if !found || proj.DistM > m.radiusM {
+		return nodeNearPath{}, false, nil
+	}
+	return nodeNearPath{
+		ID:        id,
+		Lat:       nLat,
+		Lon:       nLon,
+		SegIdx:    proj.SegIdx,
+		PointIdx:  nearestVertexIndex(m.proj.verts, nLat, nLon),
+		DistM:     proj.DistM,
+		ProjLat:   proj.Lat,
+		ProjLon:   proj.Lon,
+		PriorLenM: proj.PriorLenM,
+		NextLenM:  proj.NextLenM,
+		Fraction:  proj.Fraction,
+	}, true, nil
+}
+
 // sortNodesNearPath puts nodes near a path in walk order: nearest vertex,
 // then distance along the walk, then node id.
 func sortNodesNearPath(out []nodeNearPath) {

@@ -1014,3 +1014,219 @@ func TestCanonNodesNearPath_SegIdxAndPointIdxAnswerDifferentQuestions(t *testing
 			got[0].SegIdx+1, walk[got[0].SegIdx+1].Lon)
 	}
 }
+
+// TestNodesNearPath_PrunesOutOfRangeNodes proves that nodesNearPath does not
+// rebuild a walk projector per candidate node in the walk's bounding box.
+func TestNodesNearPath_PrunesOutOfRangeNodes(t *testing.T) {
+	d := emptyCanon(t)
+	ctx := context.Background()
+
+	// 200-vertex diagonal walk across ~20 km.
+	const nVerts = 200
+	walk := make([]Point, nVerts)
+	for i := range nVerts {
+		frac := float64(i) / float64(nVerts-1)
+		walk[i] = Point{
+			Lat: 54.0 + 0.2*frac,
+			Lon: -3.0 + 0.2*frac,
+		}
+	}
+
+	// 300 nodes inside the walk's bounding box but far (> 5 km) from the diagonal.
+	const nFar = 300
+	for i := range nFar {
+		frac := float64(i) / float64(nFar)
+		mustAddNode(t, ctx, d, 54.18+0.01*frac, -2.99+0.01*frac)
+	}
+
+	got, err := nodesNearPathIn(t, ctx, d, walk, 15, nil)
+	if err != nil {
+		t.Fatalf("nodesNearPath: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("got %d nodes, want 0", len(got))
+	}
+
+	allocs := testing.AllocsPerRun(3, func() {
+		res, err := nodesNearPath(ctx, d, walk, 15, nil)
+		if err != nil || len(res) != 0 {
+			t.Fatalf("nodesNearPath: res=%d err=%v", len(res), err)
+		}
+	})
+	// Hoisting newWalkProjector + chunk boxes allocates O(1) per call, not
+	// O(nFar) per candidate node.
+	const maxAllocs = 50
+	if allocs > maxAllocs {
+		t.Fatalf("nodesNearPath did %.0f allocs for %d out-of-range nodes (want <= %d): walk projector is not hoisted",
+			allocs, nFar, maxAllocs)
+	}
+}
+
+// TestNodesNearPath_ChunkPruningMatchesFullScan checks that nodesNearPath
+// returns byte-identical results to an unpruned full scan across near, far,
+// boundary, excluded, cross-chunk tie, antimeridian, and near-polar cases.
+func TestNodesNearPath_ChunkPruningMatchesFullScan(t *testing.T) {
+	fullScan := func(t *testing.T, ctx context.Context, c *MemCanon, verts []Point, radiusM float64, exclude []NodeID) []nodeNearPath {
+		t.Helper()
+		minLat, maxLat, minLon, maxLon := walkSearchBox(verts, radiusM)
+		rows, err := c.NodesInBox(ctx, Bounds{MinLat: minLat, MaxLat: maxLat, MinLon: minLon, MaxLon: maxLon})
+		if err != nil {
+			t.Fatalf("NodesInBox: %v", err)
+		}
+		var out []nodeNearPath
+		for _, r := range rows {
+			n, inside, err := measureNodeNearPath(verts, radiusM, exclude, r.ID, r.Lat, r.Lon)
+			if err != nil {
+				t.Fatalf("measureNodeNearPath: %v", err)
+			}
+			if inside {
+				out = append(out, n)
+			}
+		}
+		sortNodesNearPath(out)
+		return out
+	}
+
+	assertEqual := func(t *testing.T, got, want []nodeNearPath) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("len(got) = %d, want %d\ngot:  %+v\nwant: %+v", len(got), len(want), got, want)
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("result[%d] mismatch:\ngot:  %+v\nwant: %+v", i, got[i], want[i])
+			}
+		}
+	}
+
+	t.Run("multi_chunk_near_far_boundary_tie_excluded", func(t *testing.T) {
+		d := emptyCanon(t)
+		ctx := context.Background()
+
+		// U-shaped walk of 140 vertices (> 4 chunks of 32 edges):
+		// legs 0..69 go north along lon=-3.0, leg 70 steps 10 m east,
+		// legs 71..139 go south along lon_east.
+		const half = 70
+		walk := make([]Point, 0, half*2)
+		const baseLat, baseLon = 54.0, -3.0
+		_, eastLon := destPoint(baseLat, baseLon, 90, 10)
+		for i := range half {
+			lat, lon := destPoint(baseLat, baseLon, 0, float64(i)*20)
+			walk = append(walk, Point{Lat: lat, Lon: lon})
+		}
+		for i := half - 1; i >= 0; i-- {
+			lat, _ := destPoint(baseLat, baseLon, 0, float64(i)*20)
+			walk = append(walk, Point{Lat: lat, Lon: eastLon})
+		}
+
+		// Near vertex in chunk 0.
+		mustAddNode(t, ctx, d, walk[5].Lat, walk[5].Lon)
+		// Mid-segment in chunk 1.
+		midLat := (walk[40].Lat + walk[41].Lat) / 2
+		mustAddNodeOffset(t, ctx, d, midLat, walk[40].Lon, 270, 7)
+		// Exact boundary and just-outside in chunk 2.
+		bLat, bLon := destPoint(walk[80].Lat, walk[80].Lon, 90, 15)
+		mustAddNode(t, ctx, d, bLat, bLon)
+		oLat, oLon := destPoint(walk[80].Lat, walk[80].Lon, 90, 15.5)
+		mustAddNode(t, ctx, d, oLat, oLon)
+		// Cross-chunk tie: equidistant between chunk 0 (west leg) and chunk 4 (east leg).
+		tieLat := walk[10].Lat
+		tieLon := (baseLon + eastLon) / 2
+		mustAddNode(t, ctx, d, tieLat, tieLon)
+		// Excluded node right on the walk.
+		excl := mustAddNode(t, ctx, d, walk[100].Lat, walk[100].Lon)
+		// Far node inside the bounding box.
+		mustAddNodeOffset(t, ctx, d, walk[30].Lat, walk[30].Lon, 90, 500)
+
+		got, err := nodesNearPathIn(t, ctx, d, walk, 15, []NodeID{excl})
+		if err != nil {
+			t.Fatalf("nodesNearPath: %v", err)
+		}
+		want := fullScan(t, ctx, d, walk, 15, []NodeID{excl})
+		assertEqual(t, got, want)
+	})
+
+	t.Run("antimeridian_crossing", func(t *testing.T) {
+		d := emptyCanon(t)
+		ctx := context.Background()
+
+		// 70-vertex walk crossing the ±180 seam.
+		walk := make([]Point, 70)
+		for i := range walk {
+			lon := 179.995 + float64(i)*0.0002
+			if lon > 180 {
+				lon -= 360
+			}
+			walk[i] = Point{Lat: 10.0, Lon: lon}
+		}
+		// Node just west of 180 and just east of -180.
+		mustAddNodeOffset(t, ctx, d, 10.0, 179.9999, 0, 5)
+		mustAddNodeOffset(t, ctx, d, 10.0, -179.9999, 180, 5)
+		mustAddNodeOffset(t, ctx, d, 10.0, 179.995, 0, 500)
+
+		got, err := nodesNearPathIn(t, ctx, d, walk, 15, nil)
+		if err != nil {
+			t.Fatalf("nodesNearPath: %v", err)
+		}
+		want := fullScan(t, ctx, d, walk, 15, nil)
+		assertEqual(t, got, want)
+	})
+
+	t.Run("near_pole", func(t *testing.T) {
+		d := emptyCanon(t)
+		ctx := context.Background()
+
+		// 70-vertex walk near the North Pole.
+		walk := make([]Point, 70)
+		for i := range walk {
+			walk[i] = Point{Lat: 89.999, Lon: -170 + float64(i)*5}
+		}
+		mustAddNode(t, ctx, d, 89.999, 0)
+		mustAddNode(t, ctx, d, 89.999, 120)
+
+		got, err := nodesNearPathIn(t, ctx, d, walk, 15, nil)
+		if err != nil {
+			t.Fatalf("nodesNearPath: %v", err)
+		}
+		want := fullScan(t, ctx, d, walk, 15, nil)
+		assertEqual(t, got, want)
+	})
+}
+
+func TestWalkChunkMatcher_SkipsFarChunks(t *testing.T) {
+	const nVerts = 200
+	walk := make([]Point, nVerts)
+	for i := range nVerts {
+		frac := float64(i) / float64(nVerts-1)
+		walk[i] = Point{
+			Lat: 54.0 + 0.2*frac,
+			Lon: -3.0 + 0.2*frac,
+		}
+	}
+	m, err := newWalkChunkMatcher(walk, 15, false)
+	if err != nil {
+		t.Fatalf("newWalkChunkMatcher: %v", err)
+	}
+	if len(m.chunks) < 5 {
+		t.Fatalf("expected >= 5 chunks for %d vertices, got %d", nVerts, len(m.chunks))
+	}
+
+	// Node inside walk bounding box but far from the diagonal visits 0 chunks.
+	_, visited, found, err := m.project(54.19, -2.99)
+	if err != nil {
+		t.Fatalf("project far: %v", err)
+	}
+	if found || visited != 0 {
+		t.Fatalf("far node: found=%v visited=%d, want found=false visited=0", found, visited)
+	}
+
+	// Node on a middle vertex visits only 1 or 2 chunks, not all of them.
+	_, visited, found, err = m.project(walk[100].Lat, walk[100].Lon)
+	if err != nil {
+		t.Fatalf("project near: %v", err)
+	}
+	if !found || visited == 0 || visited >= len(m.chunks) {
+		t.Fatalf("near node: found=%v visited=%d (total chunks=%d), want found=true and 0 < visited < total",
+			found, visited, len(m.chunks))
+	}
+}

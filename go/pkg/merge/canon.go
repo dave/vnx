@@ -164,9 +164,16 @@ func nodesNearPath(ctx context.Context, c Canon, verts []Point, radiusM float64,
 	if err != nil {
 		return nil, fmt.Errorf("nodes near path: %w", err)
 	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	matcher, err := newWalkChunkMatcher(verts, radiusM, minLon == -180 && maxLon == 180)
+	if err != nil {
+		return nil, fmt.Errorf("nodes near path: %w", err)
+	}
 	var out []nodeNearPath
 	for _, r := range rows {
-		n, inside, err := measureNodeNearPath(verts, radiusM, exclude, r.ID, r.Lat, r.Lon)
+		n, inside, err := matcher.measureNode(exclude, r.ID, r.Lat, r.Lon)
 		if err != nil {
 			return nil, fmt.Errorf("project node %d onto walk of %d vertices: %w", r.ID, len(verts), err)
 		}

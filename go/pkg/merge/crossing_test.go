@@ -693,3 +693,175 @@ func TestCrossing_SegIndexAntimeridianSeamParity(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossing_OutAndBackCanonArcDoesNotJumpPass(t *testing.T) {
+	t.Run("hairpin_3m_offset", func(t *testing.T) {
+		ctx := context.Background()
+		d := emptyCanon(t)
+
+		// Out-and-back hairpin canon arc: east along y=0 from x=0 to x=500,
+		// north 3 m to y=3, then west along y=3 back to x=50 (ending > 15 m
+		// from the start node so AddLeg keeps it as a single open canon arc).
+		addTestLeg(t, ctx, d, "hairpin", []Point{
+			mPt(0, 0),
+			mPt(500, 0),
+			mPt(500, 3),
+			mPt(50, 3),
+		})
+
+		// Cross at x=200 and x=400 across both passes.
+		res := addTestLeg(t, ctx, d, "crossings", []Point{
+			mPt(200, -100),
+			mPt(200, 100),
+			mPt(400, 100),
+			mPt(400, -100),
+		})
+
+		var minted []CrossingRecord
+		for _, rec := range res.Crossings.Canon {
+			if rec.Outcome == CrossingMinted {
+				minted = append(minted, rec)
+			}
+		}
+		if len(minted) != 2 {
+			t.Fatalf("minted crossings = %d, want 2 (%+v)", len(minted), res.Crossings.Canon)
+		}
+
+		// Total arc length = 500 + 3 + 450 = 953 m.
+		// First split is at x=200 on the return pass (~803/953), second is at
+		// x=400 on the return pass (~603/803) — never jumping to the outbound
+		// pass (~400/803).
+		wantFracs := []float64{803.0 / 953.0, 603.0 / 803.0}
+		wantPts := []Point{mPt(200, 3), mPt(400, 3)}
+		for i, rec := range minted {
+			if math.Abs(rec.Fraction-wantFracs[i]) > 1e-3 {
+				t.Fatalf("minted[%d].Fraction = %.6f, want ~%.6f (rec=%+v)", i, rec.Fraction, wantFracs[i], rec)
+			}
+			if dist := HaversineMetres(rec.Lat, rec.Lon, wantPts[i].Lat, wantPts[i].Lon); dist > 1.0 {
+				t.Fatalf("minted[%d] is %.3f m from expected point, want <= 1 m", i, dist)
+			}
+		}
+
+		// The second split's next half must be the ~200 m return segment from
+		// (400, 3) to (200, 3), not a split routed through the hairpin bend.
+		nextArc, ok, err := d.CanonArc(ctx, minted[1].NextHalfID)
+		if err != nil || !ok {
+			t.Fatalf("read second split NextHalfID %d: ok=%v err=%v", minted[1].NextHalfID, ok, err)
+		}
+		cum := arcCumDistM(nextArc.Vertices)
+		nextLen := cum[len(cum)-1]
+		if math.Abs(nextLen-200.0) > 2.0 {
+			t.Fatalf("second split next half length = %.3f m, want ~200 m (verts=%+v)", nextLen, nextArc.Vertices)
+		}
+	})
+
+	t.Run("coincident_out_and_back_stem", func(t *testing.T) {
+		ctx := context.Background()
+		d := emptyCanon(t)
+
+		// Out-and-back canon arc with a turnaround loop whose return stem lies
+		// directly on top of the outbound stem (y=0). A global nearest-point
+		// projection after the first split would jump from the return pass
+		// (measure 750 m) onto the coincident outbound pass (measure 350 m).
+		addTestLeg(t, ctx, d, "lollipop", []Point{
+			mPt(0, 0),
+			mPt(500, 0),
+			mPt(500, 50),
+			mPt(450, 50),
+			mPt(450, 0),
+			mPt(100, 0),
+		})
+
+		// Cross at x=200 and x=350.
+		res := addTestLeg(t, ctx, d, "double-cross", []Point{
+			mPt(200, -100),
+			mPt(200, 100),
+			mPt(350, 100),
+			mPt(350, -100),
+		})
+
+		var minted []CrossingRecord
+		for _, rec := range res.Crossings.Canon {
+			if rec.Outcome == CrossingMinted {
+				minted = append(minted, rec)
+			}
+		}
+		if len(minted) != 2 {
+			t.Fatalf("minted crossings = %d, want 2 (%+v)", len(minted), res.Crossings.Canon)
+		}
+
+		// Total arc length = 500 + 50 + 50 + 50 + 350 = 1000 m.
+		// First split on return stem at x=200: measure 900/1000 = 0.9.
+		// Second split on return stem at x=350: measure 750/900 = 0.8333...
+		// (jumping to the outbound stem would split at 350/900 = 0.3889).
+		wantFracs := []float64{900.0 / 1000.0, 750.0 / 900.0}
+		wantPts := []Point{mPt(200, 0), mPt(350, 0)}
+		for i, rec := range minted {
+			if math.Abs(rec.Fraction-wantFracs[i]) > 1e-3 {
+				t.Fatalf("minted[%d].Fraction = %.6f, want ~%.6f (rec=%+v)", i, rec.Fraction, wantFracs[i], rec)
+			}
+			if dist := HaversineMetres(rec.Lat, rec.Lon, wantPts[i].Lat, wantPts[i].Lon); dist > 1.0 {
+				t.Fatalf("minted[%d] is %.3f m from expected point, want <= 1 m", i, dist)
+			}
+		}
+
+		// The second split's next half must be the ~150 m return segment from
+		// (350, 0) to (200, 0), not a 550 m piece containing the turnaround loop.
+		nextArc, ok, err := d.CanonArc(ctx, minted[1].NextHalfID)
+		if err != nil || !ok {
+			t.Fatalf("read second split NextHalfID %d: ok=%v err=%v", minted[1].NextHalfID, ok, err)
+		}
+		cum := arcCumDistM(nextArc.Vertices)
+		nextLen := cum[len(cum)-1]
+		if math.Abs(nextLen-150.0) > 2.0 {
+			t.Fatalf("second split next half length = %.3f m, want ~150 m (verts=%+v)", nextLen, nextArc.Vertices)
+		}
+	})
+
+	t.Run("self_crossing_loop_canon_arc", func(t *testing.T) {
+		ctx := context.Background()
+		d := emptyCanon(t)
+
+		// Self-crossing loop canon arc: segment 0 (0,0)->(400,0) and segment 3
+		// (300,100)->(300,-100) cross at (300,0) (measures 300 m and 700 m).
+		addTestLeg(t, ctx, d, "self-loop", []Point{
+			mPt(0, 0),
+			mPt(400, 0),
+			mPt(400, 100),
+			mPt(300, 100),
+			mPt(300, -100),
+			mPt(200, -100),
+		})
+
+		// First crosses segment 4 at (250,-100) (measure 850/900), then crosses
+		// the self-intersection at (300,0) (segment 3 at measure 700/850).
+		res := addTestLeg(t, ctx, d, "loop-cross", []Point{
+			mPt(250, -200),
+			mPt(250, -50),
+			mPt(350, 50),
+		})
+
+		var minted []CrossingRecord
+		for _, rec := range res.Crossings.Canon {
+			if rec.Outcome == CrossingMinted {
+				minted = append(minted, rec)
+			}
+		}
+		if len(minted) != 2 {
+			t.Fatalf("minted crossings = %d, want 2 (%+v)", len(minted), res.Crossings.Canon)
+		}
+
+		// Second split must stay on segment 3 (~700/850 = 0.8235), never jump
+		// to segment 0 (~300/850 = 0.3529).
+		wantFracs := []float64{850.0 / 900.0, 700.0 / 850.0}
+		wantPts := []Point{mPt(250, -100), mPt(300, 0)}
+		for i, rec := range minted {
+			if math.Abs(rec.Fraction-wantFracs[i]) > 1e-3 {
+				t.Fatalf("minted[%d].Fraction = %.6f, want ~%.6f (rec=%+v)", i, rec.Fraction, wantFracs[i], rec)
+			}
+			if dist := HaversineMetres(rec.Lat, rec.Lon, wantPts[i].Lat, wantPts[i].Lon); dist > 1.0 {
+				t.Fatalf("minted[%d] is %.3f m from expected point, want <= 1 m", i, dist)
+			}
+		}
+	})
+}

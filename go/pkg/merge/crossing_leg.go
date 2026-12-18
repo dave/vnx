@@ -2,7 +2,6 @@ package merge
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -11,6 +10,8 @@ import (
 const crossingMeasureDedupeEps = 1e-6
 
 type crossingHit struct {
+	segIdx   int
+	u        float64
 	measureM float64
 	lat      float64
 	lon      float64
@@ -110,6 +111,8 @@ func splitCanonAtCrossings(
 					measureM = cum[j] + float64(u*(cum[j+1]-cum[j]))
 				}
 				hits = append(hits, crossingHit{
+					segIdx:   j,
+					u:        u,
 					measureM: measureM,
 					lat:      lat,
 					lon:      lon,
@@ -123,6 +126,9 @@ func splitCanonAtCrossings(
 		sort.Slice(hits, func(a, b int) bool {
 			if hits[a].measureM != hits[b].measureM {
 				return hits[a].measureM > hits[b].measureM
+			}
+			if hits[a].segIdx != hits[b].segIdx {
+				return hits[a].segIdx > hits[b].segIdx
 			}
 			if hits[a].lat != hits[b].lat {
 				return hits[a].lat < hits[b].lat
@@ -141,26 +147,29 @@ func splitCanonAtCrossings(
 		liveID := c.ID
 		liveVerts := c.Vertices
 		liveTotalM := totalM
-		didSplit := false
+		splitSegIdx := -1
+		splitU := 0.0
 
 		for k, xp := range deduped {
+			// Earlier splits in this loop are strictly at higher measure, so all
+			// segments before splitSegIdx are unchanged in liveVerts and keep
+			// their original measure. Only when a subsequent hit lands on the
+			// same truncated segment as the previous split do we rescale its
+			// linear parameter u onto [0, splitU] of the shortened tail segment,
+			// matching SplitPolylineAtFraction without globally re-projecting
+			// (which can jump to another pass on a looping or out-and-back arc).
 			measureM := xp.measureM
-			if didSplit {
-				proj, err := projectProbeOntoWalk(liveVerts, xp.lat, xp.lon)
-				if errors.Is(err, ErrWalkHasNoLength) {
-					rep.Canon = append(rep.Canon, CrossingRecord{
-						Lat:      xp.lat,
-						Lon:      xp.lon,
-						ArcID:    liveID,
-						Fraction: 0,
-						Outcome:  CrossingDeclineTerminalFraction,
-					})
-					continue
+			if xp.segIdx == splitSegIdx {
+				liveSegLen := liveTotalM - cum[xp.segIdx]
+				switch {
+				case xp.u == 0:
+					measureM = cum[xp.segIdx]
+				case splitU > 0 && xp.u < splitU && liveSegLen > 0:
+					uLive := xp.u / splitU
+					measureM = cum[xp.segIdx] + float64(uLive*liveSegLen)
+				default:
+					measureM = liveTotalM
 				}
-				if err != nil {
-					return CrossingReport{}, nil, fmt.Errorf("crossing splits: project onto prior half %d: %w", liveID, err)
-				}
-				measureM = proj.PriorLenM
 			}
 			frac := 0.0
 			if liveTotalM > 0 {
@@ -300,7 +309,8 @@ func splitCanonAtCrossings(
 				liveVerts = liveArc.Vertices
 				liveCum := arcCumDistM(liveVerts)
 				liveTotalM = liveCum[len(liveCum)-1]
-				didSplit = true
+				splitSegIdx = xp.segIdx
+				splitU = xp.u
 			}
 		}
 	}

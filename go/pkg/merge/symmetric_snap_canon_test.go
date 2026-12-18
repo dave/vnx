@@ -37,7 +37,7 @@ func runSnapProducer(
 	pts []Point, seams []legSeam, startT, endT *NodeID,
 ) ([]Point, []legSeam, SymmetricSnapReport) {
 	t.Helper()
-	outPts, outSeams, rep, err := legSeamsFromNearbyNodes(ctx, d, pts, seams, nil, startT, endT)
+	outPts, outSeams, rep, err := legSeamsFromNearbyNodes(ctx, d, pts, seams, nil, startT, endT, nil)
 	if err != nil {
 		t.Fatalf("LegSeamsFromNearbyNodes: %v", err)
 	}
@@ -563,7 +563,7 @@ func TestSymmetricSnap_NodeIdentityHoldsAcrossAnAdoptedSeam(t *testing.T) {
 
 	pts := snapStraightLeg()
 
-	outPts, seams, rep, err := legSeamsFromNearbyNodes(ctx, d, pts, nil, nil, nil, nil)
+	outPts, seams, rep, err := legSeamsFromNearbyNodes(ctx, d, pts, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("legSeamsFromNearbyNodesTx: %v", err)
 	}
@@ -632,7 +632,7 @@ func TestSymmetricSnap_NodeIdentityHoldsAcrossAnAdoptedSeam(t *testing.T) {
 		snapMarker(t, ctx, cd, "marker", 600, EndpointWarpRadiusM*0.7)
 		cBefore := censusNetwork(t, ctx, cd)
 
-		cPts, cSeams, cRep, err := legSeamsFromNearbyNodes(ctx, cd, snapStraightLeg(), nil, nil, nil, nil)
+		cPts, cSeams, cRep, err := legSeamsFromNearbyNodes(ctx, cd, snapStraightLeg(), nil, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("legSeamsFromNearbyNodesTx: %v", err)
 		}

@@ -82,8 +82,17 @@ func describeAlign(rep AlignReport) string {
 func alignCrossFixture(t *testing.T, ctx context.Context, label string) (d *MemCanon, arcA, arcB ArcID, totalA, totalB float64) {
 	t.Helper()
 	dd := emptyCanon(t)
-	addTestLeg(t, ctx, dd, "arcA", []Point{mPt(0, 0), mPt(1000, 0)})
-	addTestLeg(t, ctx, dd, "arcB", []Point{mPt(500, -100), mPt(500, 100)})
+	addRaw := func(name string, pts []Point) {
+		a, err := prepareArc(ctx, dd, pts, nil, nil)
+		if err != nil {
+			t.Fatalf("%s: prepareArc %s: %v", label, name, err)
+		}
+		if _, err := dd.AddArc(ctx, a); err != nil {
+			t.Fatalf("%s: AddArc %s: %v", label, name, err)
+		}
+	}
+	addRaw("arcA", []Point{mPt(0, 0), mPt(1000, 0)})
+	addRaw("arcB", []Point{mPt(500, -100), mPt(500, 100)})
 	committed := committedArcs(t, ctx, dd)
 	if len(committed) != 2 {
 		t.Fatalf("%s: committed %d arcs, want 2 — arcA and arcB must land as two independent, uncut arcs for this fixture to isolate the align step", label, len(committed))

@@ -288,6 +288,7 @@ func insertSymmetricSnapSeams(
 	takes []nodeNearPath,
 	rep *SymmetricSnapReport,
 	ords []int,
+	crossingMinted map[NodeID]bool,
 ) ([]Point, []legSeam, error) {
 	// insertAfter[k] is the list of adopted candidates whose vertex belongs
 	// immediately after original vertex k; atVertex[k] is the list that landed
@@ -356,10 +357,9 @@ func insertSymmetricSnapSeams(
 			Idx:     takeIdx[i],
 			Node:    c.ID,
 			HasNode: true,
-			// Every node here existed in canon before this leg's commit — the
-			// search excluded everything this leg already claims — so Adopted
-			// is unconditional and needs no mintedThisLeg correction.
-			Adopted: true,
+			// True for every node that already existed in canon before this leg
+			// ran; false for nodes minted by this leg's crossing-split pass.
+			Adopted: !crossingMinted[c.ID],
 			// ⚠ Absorbed, NOT merely Adopted. applyLegBoundaryWarp moves the
 			// leg ONLY for Absorbed; see this producer's own doc.
 			Absorbed:  true,

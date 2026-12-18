@@ -262,8 +262,12 @@ func splitNodeCoord(a, b walkPoint, t float64) (lat, lon float64, ele *float64) 
 	case 1:
 		return b.Lat, b.Lon, eleAsPtr(b.Ele)
 	default:
+		lon := a.Lon + (b.Lon-a.Lon)*t
+		if math.Abs(b.Lon-a.Lon) > 180 {
+			lon = wrapLon(a.Lon + wrapLonDelta(b.Lon-a.Lon)*t)
+		}
 		return a.Lat + (b.Lat-a.Lat)*t,
-			a.Lon + (b.Lon-a.Lon)*t,
+			lon,
 			interpEle(a.Ele, b.Ele, t)
 	}
 }

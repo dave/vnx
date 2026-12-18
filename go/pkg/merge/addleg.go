@@ -30,10 +30,12 @@ func NoFill(context.Context, []Point) error { return nil }
 
 // LegResult is what AddLeg did to the canon and the leg.
 type LegResult struct {
-	// TJunction and Align are the T-junction split's and the align step's
-	// reports: every canon arc the leg cut, in the order it cut them.
+	// TJunction, Align, and Crossings are the T-junction split's, the align
+	// step's, and the crossing-split pass's reports: every canon arc the leg
+	// cut, in the order it cut them.
 	TJunction TjunctionReport
 	Align     AlignReport
+	Crossings CrossingReport
 
 	// Warp is the leg's final endpoint warp: StartNode and EndNode are the
 	// existing nodes its two ends joined, nil where the end minted its own.
@@ -68,9 +70,9 @@ type LegResult struct {
 
 // AddLeg merges one leg into the canon. Its steps run in this order: the
 // T-junction split, the endpoint warp, FillElevation, the follow, the align
-// step, the interior-node seams, the rides, the symmetric snap, the boundary
-// warp, the unresolved terminals, and then the pieces, each checked for a
-// duplicate arc.
+// step, the interior-node seams, the rides, the crossing splits, the symmetric
+// snap, the boundary warp, the unresolved terminals, and then the pieces, each
+// checked for a duplicate arc.
 //
 // Preconditions, each checked first with a clear error:
 //   - canon is not nil;
@@ -216,6 +218,16 @@ func addLeg(ctx context.Context, canon Canon, pts []Point, opts LegOptions) (Leg
 		return LegResult{}, err
 	}
 
+	// The crossing-split pass: where an OFF stretch of this leg crosses an
+	// un-ridden canon arc mid-arc, split the canon arc so a node exists at the
+	// intersection before the symmetric snap runs. The leg half of each
+	// crossing is then picked up as a seam by legSeamsFromNearbyNodes below.
+	crossingRep, crossingMinted, err := splitCanonAtCrossings(ctx, canon, followed, asm.OnPieces, rides)
+	if err != nil {
+		return LegResult{}, err
+	}
+	res.Crossings = crossingRep
+
 	// The symmetric snap: the THIRD proximity question. Does an existing
 	// NODE fall on the geometry about to be committed? The endpoint warp and
 	// the T-junction split ask about the leg's TERMINALS and the follow about
@@ -235,7 +247,7 @@ func addLeg(ctx context.Context, canon Canon, pts []Point, opts LegOptions) (Leg
 	// use: this INSERTS a vertex at each adopted projection, which renumbers
 	// every later index, and the producer does that remapping itself.
 	var snapRep SymmetricSnapReport
-	followed, seams, snapRep, err = legSeamsFromNearbyNodes(ctx, canon, followed, seams, asm.OnPieces, warpRep.StartNode, warpRep.EndNode)
+	followed, seams, snapRep, err = legSeamsFromNearbyNodes(ctx, canon, followed, seams, asm.OnPieces, warpRep.StartNode, warpRep.EndNode, crossingMinted)
 	if err != nil {
 		return LegResult{}, err
 	}

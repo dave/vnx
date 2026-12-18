@@ -81,13 +81,10 @@ import (
 // does not touch the junction it claims — an arc whose endpoint node is up to
 // 15 m off the end of its own polyline.
 //
-// `Adopted` is unconditionally TRUE, and unlike [legSeamsFromAlign] this needs
-// no mintedThisLeg correction. That function has to make one because the align step cuts a
-// leg's own boundaries in its own order and a later boundary can resolve onto a
-// node an earlier one of the SAME pass just minted. Nothing here mints
-// anything, and the search explicitly excludes every node this leg already
-// claims, so every node adopted here existed in canon before this leg's commit
-// began — which is exactly what `Adopted` means.
+// `Adopted` is `!crossingMinted[cand.ID]`: true for every node that already
+// existed in canon before this leg ran, and false for nodes minted by this
+// leg's own crossing-split pass immediately beforehand. The search still
+// excludes every node this leg already claims via align seams or terminals.
 //
 // `AbsorbedM` is the candidate's own DistM: how far the leg has to reach to
 // touch the node, which is the same quantity the align step records when a boundary is
@@ -129,6 +126,7 @@ func legSeamsFromNearbyNodes(
 	seams []legSeam,
 	onRanges []OnPieceRange,
 	startTerminal, endTerminal *NodeID,
+	crossingMinted map[NodeID]bool,
 ) ([]Point, []legSeam, SymmetricSnapReport, error) {
 	st := stateOf(ctx)
 	var rep SymmetricSnapReport
@@ -287,7 +285,7 @@ func legSeamsFromNearbyNodes(
 		return pts, seams, rep, nil
 	}
 
-	outPts, outSeams, err := insertSymmetricSnapSeams(pts, seams, takes, &rep, ords)
+	outPts, outSeams, err := insertSymmetricSnapSeams(pts, seams, takes, &rep, ords, crossingMinted)
 	if err != nil {
 		return nil, nil, rep, err
 	}

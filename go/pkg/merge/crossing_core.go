@@ -94,8 +94,8 @@ const (
 
 // segIndex is a uniform degree-grid index over a leg's OFF segments, used to
 // find OFF segments whose bounding box may meet a canon segment without an
-// O(N*M) scan. Segments that cross the ±180° antimeridian (or span very many
-// cells) live in wrapSegs and are always returned by near.
+// O(N*M) scan. Segments that cross or approach the ±180° antimeridian (or span
+// very many cells) live in wrapSegs and are always returned by near.
 type segIndex struct {
 	cells    map[[2]int][]int
 	wrapSegs []int
@@ -119,7 +119,9 @@ func newOffSegIndex(pts []Point, onRanges []OnPieceRange) (*segIndex, []Point) {
 		}
 		a, b := pts[i], pts[i+1]
 		offPts = append(offPts, a, b)
-		if math.Abs(b.Lon-a.Lon) > 180 {
+		if math.Abs(b.Lon-a.Lon) > 180 ||
+			math.Abs(a.Lon) >= 180-segIndexCellDeg ||
+			math.Abs(b.Lon) >= 180-segIndexCellDeg {
 			ix.wrapSegs = append(ix.wrapSegs, i)
 			continue
 		}
@@ -282,7 +284,8 @@ func pointToSegmentDistM(a, b Point, lat, lon float64) float64 {
 	cosLat := detmath.Cos(lat * math.Pi / 180.0)
 
 	aDLon := wrapLonDelta(a.Lon - lon)
-	bDLon := wrapLonDelta(b.Lon - lon)
+	segDLon := wrapLonDelta(b.Lon - a.Lon)
+	bDLon := aDLon + segDLon
 	ax, ay := float64(aDLon*metresPerDeg*cosLat), float64((a.Lat-lat)*metresPerDeg)
 	bx, by := float64(bDLon*metresPerDeg*cosLat), float64((b.Lat-lat)*metresPerDeg)
 
@@ -306,7 +309,7 @@ func pointToSegmentDistM(a, b Point, lat, lon float64) float64 {
 		pLat, pLon = b.Lat, b.Lon
 	default:
 		pLat = a.Lat + float64(t*(b.Lat-a.Lat))
-		pLon = wrapLon(lon + (aDLon + float64(t*(bDLon-aDLon))))
+		pLon = wrapLon(a.Lon + float64(t*segDLon))
 	}
 	return HaversineMetres(lat, lon, pLat, pLon)
 }

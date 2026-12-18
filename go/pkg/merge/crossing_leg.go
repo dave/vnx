@@ -2,6 +2,7 @@ package merge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -140,11 +141,30 @@ func splitCanonAtCrossings(
 		liveID := c.ID
 		liveVerts := c.Vertices
 		liveTotalM := totalM
+		didSplit := false
 
 		for k, xp := range deduped {
+			measureM := xp.measureM
+			if didSplit {
+				proj, err := projectProbeOntoWalk(liveVerts, xp.lat, xp.lon)
+				if errors.Is(err, ErrWalkHasNoLength) {
+					rep.Canon = append(rep.Canon, CrossingRecord{
+						Lat:      xp.lat,
+						Lon:      xp.lon,
+						ArcID:    liveID,
+						Fraction: 0,
+						Outcome:  CrossingDeclineTerminalFraction,
+					})
+					continue
+				}
+				if err != nil {
+					return CrossingReport{}, nil, fmt.Errorf("crossing splits: project onto prior half %d: %w", liveID, err)
+				}
+				measureM = proj.PriorLenM
+			}
 			frac := 0.0
 			if liveTotalM > 0 {
-				frac = xp.measureM / liveTotalM
+				frac = measureM / liveTotalM
 			}
 
 			// 1. On-arc endpoint identity rule: adopt an endpoint node of the
@@ -166,7 +186,7 @@ func splitCanonAtCrossings(
 			}
 
 			// 2. Terminal-fraction / measureEps guard.
-			if !(liveTotalM > 0) || xp.measureM <= measureEps || xp.measureM >= liveTotalM-measureEps || !(frac > 0 && frac < 1) {
+			if !(liveTotalM > 0) || measureM <= measureEps || measureM >= liveTotalM-measureEps || !(frac > 0 && frac < 1) {
 				rep.Canon = append(rep.Canon, CrossingRecord{
 					Lat:      xp.lat,
 					Lon:      xp.lon,
@@ -190,9 +210,9 @@ func splitCanonAtCrossings(
 				continue
 			}
 
-			// 4. Preview split coordinate and check network-wide one-node rule
-			// against both the geometric crossing and the exact coordinate
-			// SplitArc would mint.
+			// 4. Preview split coordinate and check ON+OFF collision and
+			// network-wide one-node rule against both the geometric crossing
+			// and the exact coordinate SplitArc would mint.
 			arc, err := canon.Arc(ctx, liveID)
 			if err != nil {
 				return CrossingReport{}, nil, fmt.Errorf("crossing splits: read arc %d: %w", liveID, err)
@@ -206,6 +226,16 @@ func splitCanonAtCrossings(
 				return CrossingReport{}, nil, fmt.Errorf("crossing splits: read end node %d of arc %d: %w", arc.EndNodeID, liveID, err)
 			}
 			sp := SplitPolylineAtFraction(start, end, arc.Polyline, frac)
+			if pointOnAnyOnPiece(pts, onRanges, sp.Lat, sp.Lon) {
+				rep.Canon = append(rep.Canon, CrossingRecord{
+					Lat:      xp.lat,
+					Lon:      xp.lon,
+					ArcID:    liveID,
+					Fraction: frac,
+					Outcome:  CrossingDeclineOnCanon,
+				})
+				continue
+			}
 
 			if nb, found, err := nearestNode(ctx, canon, xp.lat, xp.lon, EndpointWarpRadiusM, nil); err != nil {
 				return CrossingReport{}, nil, fmt.Errorf("crossing splits: nearest node at crossing: %w", err)
@@ -270,6 +300,7 @@ func splitCanonAtCrossings(
 				liveVerts = liveArc.Vertices
 				liveCum := arcCumDistM(liveVerts)
 				liveTotalM = liveCum[len(liveCum)-1]
+				didSplit = true
 			}
 		}
 	}

@@ -453,3 +453,243 @@ func TestCrossing_GPSWobbleOnRiddenStretchMintsZeroCrossings(t *testing.T) {
 		t.Fatalf("got %d arcs and %d nodes, want 1 arc and 2 nodes", len(snap.Arcs), len(snap.Nodes))
 	}
 }
+
+func TestCrossing_OnOffCollisionDeclinesOnCanon(t *testing.T) {
+	t.Run("on_off_collision_declines_on_canon", func(t *testing.T) {
+		ctx := context.Background()
+		d := emptyCanon(t)
+
+		// Pre-existing canon with two arcs crossing at (500, 0) without a node
+		// at the crossing.
+		arcA := addCanonArc(t, d, []Point{mPt(0, 0), mPt(1000, 0)})
+		arcB := addCanonArc(t, d, []Point{mPt(500, -500), mPt(500, 500)})
+
+		// Incoming leg rides arc A as an ON piece through (500, 0), loops away,
+		// and crosses un-ridden arc B right at (500, 0) on an OFF segment.
+		res := addTestLeg(t, ctx, d, "ride-a-cross-b-at-x", []Point{
+			mPt(0, 0),
+			mPt(500, 0),
+			mPt(1000, 0),
+			mPt(1000, 300),
+			mPt(700, 300),
+			mPt(700, 200),
+			mPt(300, -200),
+		})
+
+		if res.Crossings.Minted() != 0 {
+			t.Fatalf("Crossings.Minted() = %d, want 0 (%+v)", res.Crossings.Minted(), res.Crossings.Canon)
+		}
+		foundOnCanon := false
+		for _, rec := range res.Crossings.Canon {
+			if rec.ArcID == arcB && rec.Outcome == CrossingDeclineOnCanon {
+				foundOnCanon = true
+				break
+			}
+		}
+		if !foundOnCanon {
+			t.Fatalf("expected CrossingDeclineOnCanon on arc %d (riding arc %d), got %+v", arcB, arcA, res.Crossings.Canon)
+		}
+
+		// Arc B must remain intact and unsplit (no orphaned degree-2 node near (500, 0)).
+		if _, ok, err := d.CanonArc(ctx, arcB); err != nil || !ok {
+			t.Fatalf("arc %d was split or missing: ok=%v err=%v", arcB, ok, err)
+		}
+		snap, deg := crossingSnapshot(t, d)
+		wantX := mPt(500, 0)
+		for _, n := range snap.Nodes {
+			if dist := HaversineMetres(n.Lat, n.Lon, wantX.Lat, wantX.Lon); dist <= 50.0 {
+				t.Fatalf("unexpected node %d (deg %d) at %.3f m from (500, 0)", n.ID, deg[n.ID], dist)
+			}
+		}
+	})
+
+	t.Run("antipodal_antimeridian_on_segment_does_not_falsely_decline", func(t *testing.T) {
+		ctx := context.Background()
+		d := emptyCanon(t)
+
+		// Direct unit check on pointToSegmentDistM: an ON segment crossing the
+		// ±180° antimeridian must be ~20,000 km from (0, 0), never 0 m.
+		a := Point{Lat: 0, Lon: 179.95}
+		b := Point{Lat: 0, Lon: -179.95}
+		if dist := pointToSegmentDistM(a, b, 0, 0); dist < 19_000_000 {
+			t.Fatalf("pointToSegmentDistM((0,179.95)->(0,-179.95), (0,0)) = %.3f m, want > 19,000,000 m", dist)
+		}
+
+		// Canon arc at (0, 0) crossed by an OFF segment while the same leg also
+		// carries an ON segment spanning the ±180° antimeridian.
+		addCanonArc(t, d, []Point{{Lat: -0.01, Lon: 0}, {Lat: 0.01, Lon: 0}})
+		pts := []Point{
+			a,
+			b,
+			{Lat: 0, Lon: -0.01},
+			{Lat: 0, Lon: 0.01},
+		}
+		onRanges := []OnPieceRange{{Lo: 0, Hi: 1}}
+		if pointOnAnyOnPiece(pts, onRanges, 0, 0) {
+			t.Fatal("pointOnAnyOnPiece returned true at (0, 0) for an antimeridian ON segment")
+		}
+
+		rep, _, err := splitCanonAtCrossings(ctx, d, pts, onRanges, nil)
+		if err != nil {
+			t.Fatalf("splitCanonAtCrossings: %v", err)
+		}
+		if rep.Minted() != 1 {
+			t.Fatalf("rep.Minted() = %d, want 1 (%+v)", rep.Minted(), rep.Canon)
+		}
+		for _, rec := range rep.Canon {
+			if rec.Outcome == CrossingDeclineOnCanon {
+				t.Fatalf("unexpected CrossingDeclineOnCanon for antipodal ON segment: %+v", rec)
+			}
+		}
+	})
+}
+
+func TestCrossing_PolarCrossing(t *testing.T) {
+	ctx := context.Background()
+	d := emptyCanon(t)
+
+	// X-crossing near the North Pole at (89.99, 0): east-west segment is ~388 m
+	// long and north-south segment is ~1112 m long.
+	addTestLeg(t, ctx, d, "ew", []Point{
+		{Lat: 89.99, Lon: -10.0},
+		{Lat: 89.99, Lon: 10.0},
+	})
+	res := addTestLeg(t, ctx, d, "ns", []Point{
+		{Lat: 89.985, Lon: 0.0},
+		{Lat: 89.995, Lon: 0.0},
+	})
+
+	if res.Crossings.Minted() != 1 {
+		t.Fatalf("Crossings.Minted() = %d, want 1 (%+v)", res.Crossings.Minted(), res.Crossings.Canon)
+	}
+	snap, deg := crossingSnapshot(t, d)
+	if len(snap.Arcs) != 4 {
+		t.Fatalf("arcs = %d, want 4", len(snap.Arcs))
+	}
+	if len(snap.Nodes) != 5 {
+		t.Fatalf("nodes = %d, want 5", len(snap.Nodes))
+	}
+	deg4 := crossingNodesWithDegree(snap, deg, 4)
+	if len(deg4) != 1 {
+		t.Fatalf("degree-4 nodes = %d, want 1", len(deg4))
+	}
+	if dist := HaversineMetres(deg4[0].Lat, deg4[0].Lon, 89.99, 0.0); dist > 1.0 {
+		t.Fatalf("polar crossing node is %.3f m from (89.99, 0), want <= 1 m", dist)
+	}
+}
+
+func TestCrossing_MultiCrossingOnLongDiagonalSegment(t *testing.T) {
+	ctx := context.Background()
+	d := emptyCanon(t)
+
+	// Single ~132 km diagonal segment where latitude variation shifts segment
+	// length nonlinearly between the first and second crossings.
+	addTestLeg(t, ctx, d, "diag", []Point{
+		{Lat: 50.0, Lon: 0.0},
+		{Lat: 51.0, Lon: 1.0},
+	})
+	// Crosses segment 0 at u=0.75 -> (50.75, 0.75) and u=0.50 -> (50.50, 0.50).
+	res := addTestLeg(t, ctx, d, "double-diag-cross", []Point{
+		{Lat: 50.80, Lon: 0.70},
+		{Lat: 50.70, Lon: 0.80},
+		{Lat: 50.45, Lon: 0.55},
+		{Lat: 50.55, Lon: 0.45},
+	})
+
+	if res.Crossings.Minted() != 2 {
+		t.Fatalf("Crossings.Minted() = %d, want 2 (%+v)", res.Crossings.Minted(), res.Crossings.Canon)
+	}
+	snap, deg := crossingSnapshot(t, d)
+	if len(snap.Arcs) != 6 {
+		t.Fatalf("arcs = %d, want 6", len(snap.Arcs))
+	}
+	if len(snap.Nodes) != 6 {
+		t.Fatalf("nodes = %d, want 6", len(snap.Nodes))
+	}
+	deg4 := crossingNodesWithDegree(snap, deg, 4)
+	if len(deg4) != 2 {
+		t.Fatalf("degree-4 nodes = %d, want 2 (deg=%v)", len(deg4), deg)
+	}
+	for _, target := range []struct {
+		name string
+		pt   Point
+	}{
+		{"u=0.75", Point{Lat: 50.75, Lon: 0.75}},
+		{"u=0.50", Point{Lat: 50.50, Lon: 0.50}},
+	} {
+		matched := false
+		for _, n := range deg4 {
+			if HaversineMetres(n.Lat, n.Lon, target.pt.Lat, target.pt.Lon) <= 1.0 {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("no degree-4 node within 1 m of %s (%+v); got deg4=%+v", target.name, target.pt, deg4)
+		}
+	}
+}
+
+func TestCrossing_SegIndexAntimeridianSeamParity(t *testing.T) {
+	cases := []struct {
+		name  string
+		pts   []Point
+		query [2]Point
+	}{
+		{
+			name: "off_at_minus_180_probed_at_plus_180",
+			pts: []Point{
+				{Lat: -0.01, Lon: -180.0},
+				{Lat: 0.01, Lon: -180.0},
+			},
+			query: [2]Point{
+				{Lat: 0.0, Lon: 179.99},
+				{Lat: 0.0, Lon: 180.0},
+			},
+		},
+		{
+			name: "off_at_plus_180_probed_at_minus_180",
+			pts: []Point{
+				{Lat: -0.01, Lon: 180.0},
+				{Lat: 0.01, Lon: 180.0},
+			},
+			query: [2]Point{
+				{Lat: 0.0, Lon: -179.99},
+				{Lat: 0.0, Lon: -180.0},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ix, _ := newOffSegIndex(tc.pts, nil)
+
+			var want []int
+			for i := 0; i+1 < len(tc.pts); i++ {
+				if _, _, _, _, ok := segmentCrossing(
+					tc.pts[i].Lat, tc.pts[i].Lon, tc.pts[i+1].Lat, tc.pts[i+1].Lon,
+					tc.query[0].Lat, tc.query[0].Lon, tc.query[1].Lat, tc.query[1].Lon,
+				); ok {
+					want = append(want, i)
+				}
+			}
+			if len(want) != 1 || want[0] != 0 {
+				t.Fatalf("precondition: brute-force crossings = %v, want [0]", want)
+			}
+
+			cand := ix.near(tc.query[0].Lat, tc.query[0].Lon, tc.query[1].Lat, tc.query[1].Lon)
+			var got []int
+			for _, i := range cand {
+				if _, _, _, _, ok := segmentCrossing(
+					tc.pts[i].Lat, tc.pts[i].Lon, tc.pts[i+1].Lat, tc.pts[i+1].Lon,
+					tc.query[0].Lat, tc.query[0].Lon, tc.query[1].Lat, tc.query[1].Lon,
+				); ok {
+					got = append(got, i)
+				}
+			}
+			if len(got) != len(want) || got[0] != want[0] {
+				t.Fatalf("segIndex crossings = %v (cand=%v), want brute-force %v", got, cand, want)
+			}
+		})
+	}
+}

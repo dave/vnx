@@ -37,6 +37,8 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"math"
+	"slices"
 )
 
 // The [APPNOTE] record signatures and fixed header sizes this reader walks.
@@ -51,6 +53,11 @@ const (
 	endOfDirectorySize     = 22
 
 	zipMethodStored = 0
+
+	// Hard directory bounds enforced before allocating directory buffers or
+	// entry slices.
+	maxCentralDirBytes = 32 << 20 // 32 MiB
+	maxZipEntries      = 65_535
 )
 
 const (
@@ -98,10 +105,17 @@ func zipMalformed(format string, args ...any) error {
 // false sentence there, about an archive the reader has just declared usable.
 // `fmt.Errorf("%w: …")` cannot give the reason back, because Unwrap returns the
 // sentinel and the reason survives only inside the formatted string.
-type containerFault struct{ reason string }
+type containerFault struct {
+	reason        string
+	limitExceeded bool
+}
 
 func (c containerFault) Error() string { return ErrContainer.Error() + ": " + c.reason }
 func (c containerFault) Unwrap() error { return ErrContainer }
+
+func zipLimitExceeded(format string, args ...any) error {
+	return containerFault{reason: fmt.Sprintf(format, args...), limitExceeded: true}
+}
 
 // readZipDirectory reads every central directory entry, in archive order,
 // duplicates included.
@@ -110,9 +124,21 @@ func readZipDirectory(r io.ReaderAt, size int64) ([]zipEntryHeader, error) {
 	if err != nil {
 		return nil, err
 	}
-	if directoryOffset+directorySize > uint64(size) {
+	if directoryOffset > uint64(size) || directorySize > uint64(size)-directoryOffset || directoryOffset > math.MaxInt64 {
 		return nil, zipMalformed("the central directory is declared at %d for %d bytes and the archive is %d bytes",
 			directoryOffset, directorySize, size)
+	}
+	if directorySize > maxCentralDirBytes {
+		return nil, zipMalformed("the central directory is %d bytes, exceeding the %d-byte limit",
+			directorySize, maxCentralDirBytes)
+	}
+	if count > directorySize/centralHeaderSize {
+		return nil, zipMalformed("the archive declares %d entries in a %d-byte central directory",
+			count, directorySize)
+	}
+	if count > maxZipEntries {
+		return nil, zipMalformed("the archive declares %d entries, exceeding the %d-entry limit",
+			count, maxZipEntries)
 	}
 	directory := make([]byte, directorySize)
 	if _, err := r.ReadAt(directory, int64(directoryOffset)); err != nil {
@@ -153,15 +179,21 @@ func readZipDirectory(r io.ReaderAt, size int64) ([]zipEntryHeader, error) {
 		p += centralHeaderSize + nameLen + extraLen + commentLen
 	}
 
-	// The bound on each payload: the nearest local header after this one, or the
-	// central directory. Computed here, once, because it takes every entry to
-	// know it and every entry needs it.
+	// The bound on each payload: the nearest strictly following local header,
+	// or the central directory. Computed in O(N log N) over deduplicated sorted
+	// offsets so duplicate localOffsets and offsets >= directoryOffset match
+	// strict-greater semantics without an O(N^2) nested scan.
+	offsets := make([]uint64, len(entries))
+	for i, e := range entries {
+		offsets[i] = e.localOffset
+	}
+	slices.Sort(offsets)
+	offsets = slices.Compact(offsets)
 	for i := range entries {
 		bound := directoryOffset
-		for _, other := range entries {
-			if other.localOffset > entries[i].localOffset && other.localOffset < bound {
-				bound = other.localOffset
-			}
+		idx, _ := slices.BinarySearch(offsets, entries[i].localOffset)
+		if next := idx + 1; next < len(offsets) && offsets[next] < bound {
+			bound = offsets[next]
 		}
 		entries[i].payloadBound = bound
 	}
@@ -247,7 +279,7 @@ func decodeEntryName(raw []byte, flags uint16) (string, error) {
 // A SHORT declaration needs nothing special: the CRC over too few bytes
 // disagrees, so the same check catches it.
 func readZipEntry(r io.ReaderAt, e zipEntryHeader) ([]byte, error) {
-	rc, err := openZipEntry(r, e)
+	rc, err := openZipEntry(r, e, maxRootDocumentBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -268,16 +300,19 @@ func readZipEntry(r io.ReaderAt, e zipEntryHeader) ([]byte, error) {
 // compressed bytes resident either. This matters: [DecodeContainer] verifies
 // every attachment and keeps none, and the whole point of that is to cost
 // nothing but time.
-func openZipEntry(r io.ReaderAt, e zipEntryHeader) (io.ReadCloser, error) {
+func openZipEntry(r io.ReaderAt, e zipEntryHeader, maxBytes uint64) (*verifyingReader, error) {
 	if !e.usableMethod() {
 		return nil, zipMalformed("entry %q uses compression method %d, which is neither stored nor deflate", e.name, e.method)
+	}
+	if maxBytes > math.MaxInt64-1 {
+		maxBytes = math.MaxInt64 - 1
 	}
 	dataStart, n, err := locateZipPayload(r, e)
 	if err != nil {
 		return nil, err
 	}
 	section := io.NewSectionReader(r, dataStart, int64(n))
-	v := &verifyingReader{name: e.name, crc: e.crc, hash: crc32.NewIEEE()}
+	v := &verifyingReader{name: e.name, crc: e.crc, hash: crc32.NewIEEE(), maxBytes: maxBytes}
 	if e.method == zipMethodStored {
 		// ⚠ THE TWO DECLARED SIZES ARE NOT COMPARED, WHICH IS §7. For a stored
 		// entry they are one quantity, so a header claiming otherwise is a defect
@@ -304,6 +339,9 @@ func openZipEntry(r io.ReaderAt, e zipEntryHeader) (io.ReadCloser, error) {
 		// that entry. Demanding the declared count here refuses a conforming
 		// archive. A SHORT declaration still needs nothing special: the CRC over
 		// too few bytes disagrees.
+		if n > maxBytes {
+			return nil, zipLimitExceeded("%q is %d bytes, exceeding the %d-byte limit", e.name, n, maxBytes)
+		}
 		v.src = section
 		return v, nil
 	}
@@ -314,14 +352,13 @@ func openZipEntry(r io.ReaderAt, e zipEntryHeader) (io.ReadCloser, error) {
 	// exactly that archive on 2026-09-10 and took an OutOfMemoryError, which
 	// escapes most catch blocks; Go has no equivalent escape but it has the same
 	// allocation. TestADeclaredInflatedSizeIsALimitNotAnAllocation bounds it.
-	//
-	// §9's resource bound for a merely large HONEST archive is a separate matter
-	// and this library still does not implement one.
 	fr := flate.NewReader(section)
 	v.closer = fr
-	// One byte past the declaration, so overrunning it is observable rather than
-	// silently truncated.
-	v.src = io.LimitReader(fr, int64(e.uncompressed)+1)
+	// Clamp the read ceiling to min(e.uncompressed, maxBytes), then allow one
+	// extra byte so overrunning either the declared size or maxBytes is
+	// observable rather than silently truncated.
+	limit := min(e.uncompressed, maxBytes)
+	v.src = io.LimitReader(fr, int64(limit)+1)
 	v.deflate = true
 	v.checkLength = true
 	v.declared = e.uncompressed
@@ -331,6 +368,9 @@ func openZipEntry(r io.ReaderAt, e zipEntryHeader) (io.ReadCloser, error) {
 // locateZipPayload finds where an entry's payload starts and how many of its
 // bytes the archive actually holds.
 func locateZipPayload(r io.ReaderAt, e zipEntryHeader) (dataStart int64, n uint64, err error) {
+	if e.localOffset > e.payloadBound || localHeaderSize > e.payloadBound-e.localOffset || e.localOffset > math.MaxInt64 {
+		return 0, 0, zipMalformed("the local header for %q starts past its payload bound", e.name)
+	}
 	header := make([]byte, localHeaderSize)
 	if _, err := r.ReadAt(header, int64(e.localOffset)); err != nil {
 		return 0, 0, zipMalformed("the local header for %q is missing or truncated: %s", e.name, err)
@@ -343,13 +383,20 @@ func locateZipPayload(r io.ReaderAt, e zipEntryHeader) (dataStart int64, n uint6
 	// archive may legitimately carry an extra field in one and not the other.
 	nameLen := uint64(binary.LittleEndian.Uint16(header[26:]))
 	extraLen := uint64(binary.LittleEndian.Uint16(header[28:]))
-	start := e.localOffset + localHeaderSize + nameLen + extraLen
-	if start > e.payloadBound {
+	headerTotal := uint64(localHeaderSize) + nameLen + extraLen
+	if headerTotal > e.payloadBound-e.localOffset {
 		return 0, 0, zipMalformed("the payload of %q starts past where it must end", e.name)
+	}
+	start := e.localOffset + headerTotal
+	if start > math.MaxInt64 {
+		return 0, 0, zipMalformed("the payload of %q starts past the archive limit", e.name)
 	}
 	n = e.compressed
 	if available := e.payloadBound - start; n > available {
 		n = available
+	}
+	if n > math.MaxInt64 {
+		return 0, 0, zipMalformed("the payload of %q exceeds the readable size limit", e.name)
 	}
 	return int64(start), n, nil
 }
@@ -372,37 +419,51 @@ type verifyingReader struct {
 	deflate     bool
 	checkLength bool
 	declared    uint64
+	maxBytes    uint64
 	read        uint64
 	done        bool
+	err         error
 }
 
 func (v *verifyingReader) Read(p []byte) (int, error) {
 	if v.done {
-		return 0, io.EOF
+		return 0, v.err
 	}
 	n, err := v.src.Read(p)
 	if n > 0 {
 		v.read += uint64(n)
 		v.hash.Write(p[:n])
+		if v.read > v.maxBytes {
+			v.done = true
+			v.err = zipLimitExceeded("%q exceeds the %d-byte limit", v.name, v.maxBytes)
+			return n, v.err
+		}
 	}
 	switch {
 	case err == io.EOF:
 		v.done = true
 		if verr := v.verify(); verr != nil {
+			v.err = verr
 			return n, verr
 		}
+		v.err = io.EOF
 		return n, io.EOF
 	case err != nil:
 		v.done = true
 		if v.deflate {
-			return n, zipMalformed("%q is not valid deflate data: %s", v.name, err)
+			v.err = zipMalformed("%q is not valid deflate data: %s", v.name, err)
+			return n, v.err
 		}
-		return n, zipMalformed("reading the payload of %q: %s", v.name, err)
+		v.err = zipMalformed("reading the payload of %q: %s", v.name, err)
+		return n, v.err
 	}
 	return n, nil
 }
 
 func (v *verifyingReader) verify() error {
+	if v.read > v.maxBytes {
+		return zipLimitExceeded("%q exceeds the %d-byte limit", v.name, v.maxBytes)
+	}
 	if v.checkLength {
 		if v.read > v.declared {
 			return zipMalformed("%q inflates to more than the %d bytes its header declares", v.name, v.declared)
@@ -427,12 +488,12 @@ func (v *verifyingReader) Close() error {
 // findEndOfCentralDirectory locates the record and follows the ZIP64 records
 // where the 32-bit fields are saturated.
 func findEndOfCentralDirectory(r io.ReaderAt, size int64) (count, offset, directorySize uint64, err error) {
+	if size < endOfDirectorySize {
+		return 0, 0, 0, zipMalformed("the file is %d bytes, which is too short to be a ZIP archive", size)
+	}
 	tailLen := int64(endOfDirectorySize + 0xffff)
 	if tailLen > size {
 		tailLen = size
-	}
-	if tailLen < endOfDirectorySize {
-		return 0, 0, 0, zipMalformed("the file is %d bytes, which is too short to be a ZIP archive", size)
 	}
 	tail := make([]byte, tailLen)
 	if _, err := r.ReadAt(tail, size-tailLen); err != nil {
@@ -454,11 +515,20 @@ func findEndOfCentralDirectory(r io.ReaderAt, size int64) (count, offset, direct
 	if found < 0 {
 		return 0, 0, 0, zipMalformed("no end-of-central-directory record, so this is not a ZIP archive")
 	}
-	count = uint64(binary.LittleEndian.Uint16(tail[found+8:]))
+	diskNum := binary.LittleEndian.Uint16(tail[found+4:])
+	dirDisk := binary.LittleEndian.Uint16(tail[found+6:])
+	if diskNum != 0 || dirDisk != 0 {
+		return 0, 0, 0, zipMalformed("multi-disk ZIP archives are not supported (disk %d, directory disk %d)", diskNum, dirDisk)
+	}
+	countThisDisk := uint64(binary.LittleEndian.Uint16(tail[found+8:]))
+	countTotal := uint64(binary.LittleEndian.Uint16(tail[found+10:]))
 	directorySize = uint64(binary.LittleEndian.Uint32(tail[found+12:]))
 	offset = uint64(binary.LittleEndian.Uint32(tail[found+16:]))
-	if count != 0xffff && directorySize != 0xffffffff && offset != 0xffffffff {
-		return count, offset, directorySize, nil
+	if countThisDisk != 0xffff && countTotal != 0xffff && countThisDisk != countTotal {
+		return 0, 0, 0, zipMalformed("single-disk archive has conflicting entry counts (%d vs %d)", countThisDisk, countTotal)
+	}
+	if countThisDisk != 0xffff && countTotal != 0xffff && directorySize != 0xffffffff && offset != 0xffffffff {
+		return countTotal, offset, directorySize, nil
 	}
 
 	locatorAt := size - tailLen + int64(found) - 20
@@ -473,7 +543,7 @@ func findEndOfCentralDirectory(r io.ReaderAt, size int64) (count, offset, direct
 		return 0, 0, 0, zipMalformed("the archive saturates a 32-bit field and carries no ZIP64 locator")
 	}
 	zip64At := binary.LittleEndian.Uint64(locator[8:])
-	if zip64At+56 > uint64(size) {
+	if zip64At > uint64(size) || 56 > uint64(size)-zip64At || zip64At > math.MaxInt64 {
 		return 0, 0, 0, zipMalformed("the ZIP64 locator points past the end of the archive")
 	}
 	record := make([]byte, 56)
@@ -483,7 +553,20 @@ func findEndOfCentralDirectory(r io.ReaderAt, size int64) (count, offset, direct
 	if binary.LittleEndian.Uint32(record) != sigZip64EndOfDirectory {
 		return 0, 0, 0, zipMalformed("the ZIP64 locator does not point at a ZIP64 end-of-central-directory record")
 	}
-	return binary.LittleEndian.Uint64(record[32:]),
+	if binary.LittleEndian.Uint64(record[4:]) < 44 {
+		return 0, 0, 0, zipMalformed("the ZIP64 end-of-central-directory record size is too small")
+	}
+	zip64Disk := binary.LittleEndian.Uint32(record[16:])
+	zip64DirDisk := binary.LittleEndian.Uint32(record[20:])
+	if zip64Disk != 0 || zip64DirDisk != 0 {
+		return 0, 0, 0, zipMalformed("multi-disk ZIP64 archives are not supported (disk %d, directory disk %d)", zip64Disk, zip64DirDisk)
+	}
+	zip64CountDisk := binary.LittleEndian.Uint64(record[24:])
+	zip64CountTotal := binary.LittleEndian.Uint64(record[32:])
+	if zip64CountDisk != zip64CountTotal {
+		return 0, 0, 0, zipMalformed("single-disk ZIP64 archive has conflicting entry counts (%d vs %d)", zip64CountDisk, zip64CountTotal)
+	}
+	return zip64CountTotal,
 		binary.LittleEndian.Uint64(record[48:]),
 		binary.LittleEndian.Uint64(record[40:]), nil
 }

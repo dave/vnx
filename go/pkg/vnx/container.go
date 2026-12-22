@@ -12,6 +12,19 @@ import (
 // archive, mirroring KMZ's doc.kml.
 const RootDocumentName = "doc.vnx"
 
+// Production decompression caps for .vnz containers.
+const (
+	maxRootDocumentBytes      = 256 << 20 // 256 MiB
+	maxAttachmentBytes        = 64 << 20  // 64 MiB
+	maxContainerInflatedBytes = 512 << 20 // 512 MiB
+)
+
+type containerLimits struct {
+	maxRoot       uint64
+	maxAttachment uint64
+	maxTotal      uint64
+}
+
 // ErrContainer means the archive itself is unusable — no document, duplicate
 // entries, an unsafe path. These are refusals, not diagnostics: nothing about
 // the library can be read at all.
@@ -47,8 +60,9 @@ type ContainerAttachment struct {
 	// only as good as the reader behind it: the io.ReaderAt must still be
 	// usable when Bytes or Open is called, so a caller that opened a file and
 	// closed it holds a handle to nothing.
-	src   io.ReaderAt
-	entry zipEntryHeader
+	src      io.ReaderAt
+	entry    zipEntryHeader
+	maxBytes uint64
 }
 
 // Bytes returns the attachment's decompressed content.
@@ -75,7 +89,15 @@ func (a ContainerAttachment) Open() (io.ReadCloser, error) {
 	if a.src == nil {
 		return nil, fmt.Errorf("%w: attachment %q has no archive behind it", ErrContainer, a.Path)
 	}
-	return openZipEntry(a.src, a.entry)
+	maxBytes := a.maxBytes
+	if maxBytes == 0 {
+		maxBytes = maxAttachmentBytes
+	}
+	rc, err := openZipEntry(a.src, a.entry, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return rc, nil
 }
 
 // Container is a decoded .vnz archive: the document, and the attachments stored
@@ -115,6 +137,14 @@ type Container struct {
 // and lets the LAST match win — so an archive holding a/doc.kml and b/doc.kml
 // silently picks b. Here "at the root" means what it says.
 func DecodeContainer(r io.ReaderAt, size int64) (*Container, []Diagnostic, error) {
+	return decodeContainerWithLimits(r, size, containerLimits{
+		maxRoot:       maxRootDocumentBytes,
+		maxAttachment: maxAttachmentBytes,
+		maxTotal:      maxContainerInflatedBytes,
+	})
+}
+
+func decodeContainerWithLimits(r io.ReaderAt, size int64, lim containerLimits) (*Container, []Diagnostic, error) {
 	entries, err := readZipDirectory(r, size)
 	if err != nil {
 		return nil, nil, err
@@ -142,12 +172,17 @@ func DecodeContainer(r io.ReaderAt, size int64) (*Container, []Diagnostic, error
 	// §7 splits an unusable compression method by WHICH entry carries it: an
 	// attachment is dropped below, and for the root document there is no document
 	// to return, so the archive is refused. That refusal comes from
-	// [readZipEntry], which names the entry and the method. A guard here as well
+	// [openZipEntry], which names the entry and the method. A guard here as well
 	// would only restate it, and red-proofed it changed nothing but the wording.
-	doc, diags, err := decodeRootEntry(r, *root)
+	rootCap := min(lim.maxRoot, lim.maxTotal)
+	doc, diags, rootRead, err := decodeRootEntry(r, *root, rootCap)
 	if err != nil {
 		return nil, nil, err
 	}
+	if rootRead > lim.maxTotal {
+		return nil, nil, fmt.Errorf("%w: container inflated size exceeds the %d-byte limit", ErrContainer, lim.maxTotal)
+	}
+	totalInflated := rootRead
 
 	attachments := make([]ContainerAttachment, 0, len(entries))
 	for i := range entries {
@@ -206,7 +241,14 @@ func DecodeContainer(r io.ReaderAt, size int64) (*Container, []Diagnostic, error
 		// through an io.SectionReader over the caller's io.ReaderAt, so this
 		// loop's high-water mark is one inflate window and not one attachment,
 		// let alone all of them.
-		if err := verifyZipEntry(r, e); err != nil {
+		remaining := lim.maxTotal - totalInflated
+		entryCap := min(lim.maxAttachment, remaining)
+		bytesRead, err := verifyZipEntry(r, e, entryCap)
+		if bytesRead > remaining || (isLimitExceeded(err) && remaining <= lim.maxAttachment) {
+			return nil, nil, fmt.Errorf("%w: container inflated size exceeds the %d-byte limit", ErrContainer, lim.maxTotal)
+		}
+		totalInflated += bytesRead
+		if err != nil {
 			diags = append(diags, Diagnostic{
 				Severity: Warning,
 				Code:     CodeAttachmentUnreadable,
@@ -215,7 +257,12 @@ func DecodeContainer(r io.ReaderAt, size int64) (*Container, []Diagnostic, error
 			})
 			continue
 		}
-		attachments = append(attachments, ContainerAttachment{Path: e.name, src: r, entry: e})
+		attachments = append(attachments, ContainerAttachment{
+			Path:     e.name,
+			src:      r,
+			entry:    e,
+			maxBytes: lim.maxAttachment,
+		})
 	}
 	return &Container{Document: doc, Attachments: attachments}, diags, nil
 }
@@ -228,36 +275,39 @@ func DecodeContainer(r io.ReaderAt, size int64) (*Container, []Diagnostic, error
 // whatever its JSON is, as it was when the entry was read whole first. A
 // document refused or malformed part way through would otherwise hide the
 // damage behind a different error.
-func decodeRootEntry(r io.ReaderAt, root zipEntryHeader) (*Document, []Diagnostic, error) {
-	rc, err := openZipEntry(r, root)
+func decodeRootEntry(r io.ReaderAt, root zipEntryHeader, maxBytes uint64) (*Document, []Diagnostic, uint64, error) {
+	rc, err := openZipEntry(r, root, maxBytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	defer rc.Close()
 	doc, diags, err := DecodeReader(rc)
 	if err != nil {
 		if _, drainErr := io.Copy(io.Discard, rc); drainErr != nil {
-			return nil, nil, drainErr
+			return nil, nil, rc.read, drainErr
 		}
-		return nil, nil, err
+		return nil, nil, rc.read, err
 	}
-	return doc, diags, nil
+	return doc, diags, rc.read, nil
 }
 
-// escapePointerToken escapes one JSON Pointer reference token ([RFC 6901]): `~`
-// becomes `~0` and `/` becomes `~1`, in that order. An attachment name is the
-// one place in this format where a member name routinely contains a slash.
 // verifyZipEntry reads an entry to its end and keeps none of it, so that the
 // checks [openZipEntry] makes at EOF — the declared length, the CRC — happen
-// without the content becoming resident.
-func verifyZipEntry(r io.ReaderAt, e zipEntryHeader) error {
-	rc, err := openZipEntry(r, e)
+// without the content becoming resident. It returns the number of bytes read
+// unconditionally so the caller can account for them even when verification fails.
+func verifyZipEntry(r io.ReaderAt, e zipEntryHeader, maxBytes uint64) (uint64, error) {
+	rc, err := openZipEntry(r, e, maxBytes)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rc.Close()
 	_, err = io.Copy(io.Discard, rc)
-	return err
+	return rc.read, err
+}
+
+func isLimitExceeded(err error) bool {
+	var f containerFault
+	return errors.As(err, &f) && f.limitExceeded
 }
 
 // faultReason is the zip-level reason without [ErrContainer]'s prose in front

@@ -19,7 +19,9 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -602,4 +604,180 @@ func TestACorruptAttachmentIsDroppedAndTheRootStillRefuses(t *testing.T) {
 	if _, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw))); err == nil {
 		t.Error("an archive whose ROOT DOCUMENT fails its CRC was accepted; there is no document to return")
 	}
+}
+
+// buildCraftedZip64 builds a minimal ZIP64 archive with arbitrary 64-bit EOCD
+// fields so tests can trigger uint64 wraparound and cap checks safely.
+func buildCraftedZip64(recordSize uint64, diskNum, dirDisk uint32, countDisk, countTotal, dirSize, dirOffset uint64, zip64AtOverride *uint64) []byte {
+	var out bytes.Buffer
+	zip64At := uint64(out.Len())
+	if zip64AtOverride != nil {
+		zip64At = *zip64AtOverride
+	}
+	le32(&out, 0x06064b50)
+	le64(&out, recordSize)
+	le16(&out, 45)
+	le16(&out, 45)
+	le32(&out, diskNum)
+	le32(&out, dirDisk)
+	le64(&out, countDisk)
+	le64(&out, countTotal)
+	le64(&out, dirSize)
+	le64(&out, dirOffset)
+
+	le32(&out, 0x07064b50)
+	le32(&out, 0)
+	le64(&out, zip64At)
+	le32(&out, 1)
+
+	le32(&out, 0x06054b50)
+	le16(&out, 0)
+	le16(&out, 0)
+	le16(&out, 0xffff)
+	le16(&out, 0xffff)
+	le32(&out, 0xffffffff)
+	le32(&out, 0xffffffff)
+	le16(&out, 0)
+	return out.Bytes()
+}
+
+func TestZip64WraparoundAndCaps(t *testing.T) {
+	t.Run("short and negative sizes", func(t *testing.T) {
+		for _, sz := range []int64{-1, 0, 21} {
+			_, _, err := vnx.DecodeContainer(bytes.NewReader(make([]byte, 32)), sz)
+			if !errors.Is(err, vnx.ErrContainer) {
+				t.Errorf("size %d: got err=%v, want ErrContainer", sz, err)
+			}
+		}
+	})
+
+	t.Run("zip64 directoryOffset+directorySize wraparound", func(t *testing.T) {
+		raw := buildCraftedZip64(44, 0, 0, 1, 1, 20, math.MaxUint64-10, nil)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("zip64At+56 wraparound", func(t *testing.T) {
+		wrap := uint64(math.MaxUint64 - 10)
+		raw := buildCraftedZip64(44, 0, 0, 1, 1, 0, 0, &wrap)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("zip64 huge entry count 1<<32", func(t *testing.T) {
+		raw := buildCraftedZip64(44, 0, 0, 1<<32, 1<<32, 0, 0, nil)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("zip64 record size too small", func(t *testing.T) {
+		raw := buildCraftedZip64(43, 0, 0, 0, 0, 0, 0, nil)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("zip64 non-zero disk numbers", func(t *testing.T) {
+		raw := buildCraftedZip64(44, 1, 0, 0, 0, 0, 0, nil)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("zip64 conflicting entry counts", func(t *testing.T) {
+		raw := buildCraftedZip64(44, 0, 0, 1, 2, 0, 0, nil)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("eocd +8=0xffff +10=1 without zip64 locator", func(t *testing.T) {
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{})
+		eocd := len(raw) - 22
+		binary.LittleEndian.PutUint16(raw[eocd+8:], 0xffff)
+		binary.LittleEndian.PutUint16(raw[eocd+10:], 1)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("eocd +8=1 +10=0xffff without zip64 locator", func(t *testing.T) {
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{})
+		eocd := len(raw) - 22
+		binary.LittleEndian.PutUint16(raw[eocd+8:], 1)
+		binary.LittleEndian.PutUint16(raw[eocd+10:], 0xffff)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("eocd +8 != +10", func(t *testing.T) {
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{})
+		eocd := len(raw) - 22
+		binary.LittleEndian.PutUint16(raw[eocd+8:], 1)
+		binary.LittleEndian.PutUint16(raw[eocd+10:], 2)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("eocd non-zero disk number", func(t *testing.T) {
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{})
+		eocd := len(raw) - 22
+		binary.LittleEndian.PutUint16(raw[eocd+4:], 1)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("entry localOffset wraparound via zip64 extra", func(t *testing.T) {
+		e := stored("doc.vnx", smallDoc)
+		e.zip64 = true
+		raw := assemble([]entrySpec{e}, assembleOpts{})
+		// Find central header and overwrite the 3rd uint64 in its ZIP64 extra
+		// field (localOffset) with math.MaxUint64 - 5.
+		cdIdx := bytes.Index(raw, []byte{0x50, 0x4b, 0x01, 0x02})
+		if cdIdx < 0 {
+			t.Fatal("central header not found")
+		}
+		nameLen := int(binary.LittleEndian.Uint16(raw[cdIdx+28:]))
+		extraStart := cdIdx + 46 + nameLen
+		// ZIP64 extra: 2B id + 2B size + 8B uncompressed + 8B compressed + 8B localOffset.
+		binary.LittleEndian.PutUint64(raw[extraStart+4+16:], math.MaxUint64-5)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
+
+	t.Run("entry uncompressed MaxUint64 via zip64 extra", func(t *testing.T) {
+		deflated := deflateBytes(t, smallDoc)
+		crc := crc32.ChecksumIEEE([]byte(smallDoc))
+		e := entrySpec{name: "doc.vnx", payload: deflated, method: 8, zip64: true, crcOverride: &crc}
+		raw := assemble([]entrySpec{e}, assembleOpts{})
+		cdIdx := bytes.Index(raw, []byte{0x50, 0x4b, 0x01, 0x02})
+		if cdIdx < 0 {
+			t.Fatal("central header not found")
+		}
+		nameLen := int(binary.LittleEndian.Uint16(raw[cdIdx+28:]))
+		extraStart := cdIdx + 46 + nameLen
+		binary.LittleEndian.PutUint64(raw[extraStart+4:], math.MaxUint64)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		if !errors.Is(err, vnx.ErrContainer) {
+			t.Fatalf("got err=%v, want ErrContainer", err)
+		}
+	})
 }

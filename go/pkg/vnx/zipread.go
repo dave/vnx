@@ -120,6 +120,10 @@ func zipLimitExceeded(format string, args ...any) error {
 // readZipDirectory reads every central directory entry, in archive order,
 // duplicates included.
 func readZipDirectory(r io.ReaderAt, size int64) ([]zipEntryHeader, error) {
+	return readZipDirectoryWithLimits(r, size, maxCentralDirBytes, maxZipEntries)
+}
+
+func readZipDirectoryWithLimits(r io.ReaderAt, size int64, maxDirBytes, maxEntries uint64) ([]zipEntryHeader, error) {
 	count, directoryOffset, directorySize, err := findEndOfCentralDirectory(r, size)
 	if err != nil {
 		return nil, err
@@ -128,17 +132,17 @@ func readZipDirectory(r io.ReaderAt, size int64) ([]zipEntryHeader, error) {
 		return nil, zipMalformed("the central directory is declared at %d for %d bytes and the archive is %d bytes",
 			directoryOffset, directorySize, size)
 	}
-	if directorySize > maxCentralDirBytes {
+	if directorySize > maxDirBytes {
 		return nil, zipMalformed("the central directory is %d bytes, exceeding the %d-byte limit",
-			directorySize, maxCentralDirBytes)
+			directorySize, maxDirBytes)
 	}
 	if count > directorySize/centralHeaderSize {
 		return nil, zipMalformed("the archive declares %d entries in a %d-byte central directory",
 			count, directorySize)
 	}
-	if count > maxZipEntries {
+	if count > maxEntries {
 		return nil, zipMalformed("the archive declares %d entries, exceeding the %d-entry limit",
-			count, maxZipEntries)
+			count, maxEntries)
 	}
 	directory := make([]byte, directorySize)
 	if _, err := r.ReadAt(directory, int64(directoryOffset)); err != nil {
@@ -524,7 +528,7 @@ func findEndOfCentralDirectory(r io.ReaderAt, size int64) (count, offset, direct
 	countTotal := uint64(binary.LittleEndian.Uint16(tail[found+10:]))
 	directorySize = uint64(binary.LittleEndian.Uint32(tail[found+12:]))
 	offset = uint64(binary.LittleEndian.Uint32(tail[found+16:]))
-	if countThisDisk != 0xffff && countTotal != 0xffff && countThisDisk != countTotal {
+	if countThisDisk != countTotal {
 		return 0, 0, 0, zipMalformed("single-disk archive has conflicting entry counts (%d vs %d)", countThisDisk, countTotal)
 	}
 	if countThisDisk != 0xffff && countTotal != 0xffff && directorySize != 0xffffffff && offset != 0xffffffff {

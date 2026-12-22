@@ -20,6 +20,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"runtime"
@@ -641,63 +642,85 @@ func buildCraftedZip64(recordSize uint64, diskNum, dirDisk uint32, countDisk, co
 	return out.Bytes()
 }
 
+func assertContainerErrContains(t *testing.T, err error, wantSubstr string) {
+	t.Helper()
+	if !errors.Is(err, vnx.ErrContainer) {
+		t.Fatalf("got err=%v, want ErrContainer", err)
+	}
+	if !strings.Contains(err.Error(), wantSubstr) {
+		t.Fatalf("got err=%q, want substring %q", err.Error(), wantSubstr)
+	}
+}
+
 func TestZip64WraparoundAndCaps(t *testing.T) {
 	t.Run("short and negative sizes", func(t *testing.T) {
 		for _, sz := range []int64{-1, 0, 21} {
 			_, _, err := vnx.DecodeContainer(bytes.NewReader(make([]byte, 32)), sz)
-			if !errors.Is(err, vnx.ErrContainer) {
-				t.Errorf("size %d: got err=%v, want ErrContainer", sz, err)
-			}
+			assertContainerErrContains(t, err, "too short to be a ZIP archive")
 		}
 	})
 
 	t.Run("zip64 directoryOffset+directorySize wraparound", func(t *testing.T) {
 		raw := buildCraftedZip64(44, 0, 0, 1, 1, 20, math.MaxUint64-10, nil)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "the central directory is declared at")
 	})
 
 	t.Run("zip64At+56 wraparound", func(t *testing.T) {
 		wrap := uint64(math.MaxUint64 - 10)
 		raw := buildCraftedZip64(44, 0, 0, 1, 1, 0, 0, &wrap)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "the ZIP64 locator points past the end of the archive")
 	})
 
 	t.Run("zip64 huge entry count 1<<32", func(t *testing.T) {
 		raw := buildCraftedZip64(44, 0, 0, 1<<32, 1<<32, 0, 0, nil)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "entries in a 0-byte central directory")
 	})
 
 	t.Run("zip64 record size too small", func(t *testing.T) {
-		raw := buildCraftedZip64(43, 0, 0, 0, 0, 0, 0, nil)
-		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{saturateEOCD: true})
+		zip64Idx := bytes.Index(raw, []byte{0x50, 0x4b, 0x06, 0x06})
+		if zip64Idx < 0 {
+			t.Fatal("ZIP64 EOCD record not found")
 		}
+		binary.LittleEndian.PutUint64(raw[zip64Idx+4:], 43)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		assertContainerErrContains(t, err, "the ZIP64 end-of-central-directory record size is too small")
 	})
 
 	t.Run("zip64 non-zero disk numbers", func(t *testing.T) {
-		raw := buildCraftedZip64(44, 1, 0, 0, 0, 0, 0, nil)
-		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
+		for _, tc := range []struct {
+			name   string
+			offset int
+		}{
+			{"disk number", 16},
+			{"directory disk", 20},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{saturateEOCD: true})
+				zip64Idx := bytes.Index(raw, []byte{0x50, 0x4b, 0x06, 0x06})
+				if zip64Idx < 0 {
+					t.Fatal("ZIP64 EOCD record not found")
+				}
+				binary.LittleEndian.PutUint32(raw[zip64Idx+tc.offset:], 1)
+				_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+				assertContainerErrContains(t, err, "multi-disk ZIP64 archives are not supported")
+			})
 		}
 	})
 
 	t.Run("zip64 conflicting entry counts", func(t *testing.T) {
-		raw := buildCraftedZip64(44, 0, 0, 1, 2, 0, 0, nil)
-		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{saturateEOCD: true})
+		zip64Idx := bytes.Index(raw, []byte{0x50, 0x4b, 0x06, 0x06})
+		if zip64Idx < 0 {
+			t.Fatal("ZIP64 EOCD record not found")
 		}
+		// Keep countTotal = 1 (matching dirSize and doc.vnx) while corrupting countThisDisk = 2.
+		binary.LittleEndian.PutUint64(raw[zip64Idx+24:], 2)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		assertContainerErrContains(t, err, "single-disk ZIP64 archive has conflicting entry counts")
 	})
 
 	t.Run("eocd +8=0xffff +10=1 without zip64 locator", func(t *testing.T) {
@@ -706,9 +729,7 @@ func TestZip64WraparoundAndCaps(t *testing.T) {
 		binary.LittleEndian.PutUint16(raw[eocd+8:], 0xffff)
 		binary.LittleEndian.PutUint16(raw[eocd+10:], 1)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "single-disk archive has conflicting entry counts")
 	})
 
 	t.Run("eocd +8=1 +10=0xffff without zip64 locator", func(t *testing.T) {
@@ -717,20 +738,35 @@ func TestZip64WraparoundAndCaps(t *testing.T) {
 		binary.LittleEndian.PutUint16(raw[eocd+8:], 1)
 		binary.LittleEndian.PutUint16(raw[eocd+10:], 0xffff)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "single-disk archive has conflicting entry counts")
+	})
+
+	t.Run("eocd +8=0xffff +10=1 with valid zip64 locator", func(t *testing.T) {
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{saturateEOCD: true})
+		eocd := len(raw) - 22
+		binary.LittleEndian.PutUint16(raw[eocd+8:], 0xffff)
+		binary.LittleEndian.PutUint16(raw[eocd+10:], 1)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		assertContainerErrContains(t, err, "single-disk archive has conflicting entry counts")
+	})
+
+	t.Run("eocd +8=1 +10=0xffff with valid zip64 locator", func(t *testing.T) {
+		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{saturateEOCD: true})
+		eocd := len(raw) - 22
+		binary.LittleEndian.PutUint16(raw[eocd+8:], 1)
+		binary.LittleEndian.PutUint16(raw[eocd+10:], 0xffff)
+		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
+		assertContainerErrContains(t, err, "single-disk archive has conflicting entry counts")
 	})
 
 	t.Run("eocd +8 != +10", func(t *testing.T) {
 		raw := assemble([]entrySpec{stored("doc.vnx", smallDoc)}, assembleOpts{})
 		eocd := len(raw) - 22
-		binary.LittleEndian.PutUint16(raw[eocd+8:], 1)
-		binary.LittleEndian.PutUint16(raw[eocd+10:], 2)
+		// Keep countTotal = 1 (matching doc.vnx) while setting countThisDisk = 2.
+		binary.LittleEndian.PutUint16(raw[eocd+8:], 2)
+		binary.LittleEndian.PutUint16(raw[eocd+10:], 1)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "single-disk archive has conflicting entry counts")
 	})
 
 	t.Run("eocd non-zero disk number", func(t *testing.T) {
@@ -738,9 +774,7 @@ func TestZip64WraparoundAndCaps(t *testing.T) {
 		eocd := len(raw) - 22
 		binary.LittleEndian.PutUint16(raw[eocd+4:], 1)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "multi-disk ZIP archives are not supported")
 	})
 
 	t.Run("entry localOffset wraparound via zip64 extra", func(t *testing.T) {
@@ -758,9 +792,7 @@ func TestZip64WraparoundAndCaps(t *testing.T) {
 		// ZIP64 extra: 2B id + 2B size + 8B uncompressed + 8B compressed + 8B localOffset.
 		binary.LittleEndian.PutUint64(raw[extraStart+4+16:], math.MaxUint64-5)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, "starts past its payload bound")
 	})
 
 	t.Run("entry uncompressed MaxUint64 via zip64 extra", func(t *testing.T) {
@@ -776,8 +808,6 @@ func TestZip64WraparoundAndCaps(t *testing.T) {
 		extraStart := cdIdx + 46 + nameLen
 		binary.LittleEndian.PutUint64(raw[extraStart+4:], math.MaxUint64)
 		_, _, err := vnx.DecodeContainer(bytes.NewReader(raw), int64(len(raw)))
-		if !errors.Is(err, vnx.ErrContainer) {
-			t.Fatalf("got err=%v, want ErrContainer", err)
-		}
+		assertContainerErrContains(t, err, fmt.Sprintf("inflated to %d bytes and its header declares", len(smallDoc)))
 	})
 }

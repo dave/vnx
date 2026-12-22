@@ -487,8 +487,11 @@ func TestOpenZipEntryMaxBytesBypass(t *testing.T) {
 				if !errors.Is(err, ErrContainer) {
 					t.Fatalf("got err=%v, want ErrContainer", err)
 				}
-				if rc.read > maxBytes+1 {
-					t.Errorf("read %d bytes, want <= %d", rc.read, maxBytes+1)
+				if !isLimitExceeded(err) {
+					t.Errorf("got err=%v, want limitExceeded error", err)
+				}
+				if rc.read != maxBytes+1 {
+					t.Errorf("read %d bytes, want %d", rc.read, maxBytes+1)
 				}
 			})
 		}
@@ -515,8 +518,61 @@ func TestOpenZipEntryMaxBytesBypass(t *testing.T) {
 		if err != nil || !bytes.Equal(got, okPayload) {
 			t.Fatalf("stored exact maxBytes read: err=%v len=%d", err, len(got))
 		}
-		if _, err := openZipEntry(bytes.NewReader(z), entries[1], maxBytes); !errors.Is(err, ErrContainer) {
-			t.Fatalf("stored maxBytes+1 (even with tiny e.uncompressed): got err=%v, want ErrContainer", err)
+		if _, err := openZipEntry(bytes.NewReader(z), entries[1], maxBytes); !errors.Is(err, ErrContainer) || !isLimitExceeded(err) {
+			t.Fatalf("stored maxBytes+1 (even with tiny e.uncompressed): got err=%v, want limitExceeded ErrContainer", err)
+		}
+	})
+}
+
+func TestReadZipDirectoryLimits(t *testing.T) {
+	t.Run("maxCentralDirBytes exact succeeds and +1 fails", func(t *testing.T) {
+		z := buildRawZip([]rawZipEntry{
+			makeStoredRawEntry("a.txt", []byte("alpha"), nil, nil),
+			makeStoredRawEntry("b.txt", []byte("beta"), nil, nil),
+		})
+		r := bytes.NewReader(z)
+		_, _, dirSize, err := findEndOfCentralDirectory(r, int64(len(z)))
+		if err != nil {
+			t.Fatalf("findEndOfCentralDirectory: %v", err)
+		}
+		entries, err := readZipDirectoryWithLimits(r, int64(len(z)), dirSize, maxZipEntries)
+		if err != nil {
+			t.Fatalf("at exact maxCentralDirBytes (%d): %v", dirSize, err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("got %d entries, want 2", len(entries))
+		}
+		_, err = readZipDirectoryWithLimits(r, int64(len(z)), dirSize-1, maxZipEntries)
+		if !errors.Is(err, ErrContainer) {
+			t.Fatalf("over maxCentralDirBytes: got err=%v, want ErrContainer", err)
+		}
+		want := fmt.Sprintf("exceeding the %d-byte limit", dirSize-1)
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("over maxCentralDirBytes: got err=%q, want substring %q", err.Error(), want)
+		}
+	})
+
+	t.Run("maxZipEntries exact succeeds and +1 fails", func(t *testing.T) {
+		z := buildRawZip([]rawZipEntry{
+			makeStoredRawEntry("a.txt", []byte("1"), nil, nil),
+			makeStoredRawEntry("b.txt", []byte("2"), nil, nil),
+			makeStoredRawEntry("c.txt", []byte("3"), nil, nil),
+		})
+		r := bytes.NewReader(z)
+		entries, err := readZipDirectoryWithLimits(r, int64(len(z)), maxCentralDirBytes, 3)
+		if err != nil {
+			t.Fatalf("at exact maxZipEntries (3): %v", err)
+		}
+		if len(entries) != 3 {
+			t.Fatalf("got %d entries, want 3", len(entries))
+		}
+		_, err = readZipDirectoryWithLimits(r, int64(len(z)), maxCentralDirBytes, 2)
+		if !errors.Is(err, ErrContainer) {
+			t.Fatalf("over maxZipEntries: got err=%v, want ErrContainer", err)
+		}
+		const want = "exceeding the 2-entry limit"
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("over maxZipEntries: got err=%q, want substring %q", err.Error(), want)
 		}
 	})
 }
